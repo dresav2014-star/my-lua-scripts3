@@ -126,6 +126,10 @@ local Config = {
 	GalaxyDetected = false,
 	GalaxyAlertText = "",
 	DingSpamActive = false,
+	MinValueFilterEnabled = false,
+	MinAlertValue = 1000,
+	MinAlertValueFloor = 0,
+	MinAlertValueCap = 1e12,
 	AlertDuration = 5,
 	MinAlertDuration = 1,
 	MaxAlertDuration = 30,
@@ -445,6 +449,8 @@ local function saveConfig(silent)
 	local payload = {
 		Speed = Config.Speed,
 		AlertDuration = Config.AlertDuration,
+		MinValueFilterEnabled = Config.MinValueFilterEnabled,
+		MinAlertValue = Config.MinAlertValue,
 		StealthMode = Config.StealthMode,
 		KeepThirdPersonZoom = Config.KeepThirdPersonZoom,
 		UseWasdLayout = Config.UseWasdLayout,
@@ -500,6 +506,12 @@ local function loadConfig()
 	end
 	if type(data.AlertDuration) == "number" then
 		Config.AlertDuration = math.clamp(math.floor(data.AlertDuration + 0.5), Config.MinAlertDuration, Config.MaxAlertDuration)
+	end
+	if type(data.MinValueFilterEnabled) == "boolean" then
+		Config.MinValueFilterEnabled = data.MinValueFilterEnabled
+	end
+	if type(data.MinAlertValue) == "number" then
+		Config.MinAlertValue = math.clamp(math.floor(data.MinAlertValue + 0.5), Config.MinAlertValueFloor, Config.MinAlertValueCap)
 	end
 	if type(data.StealthMode) == "boolean" then
 		Config.StealthMode = data.StealthMode
@@ -647,9 +659,12 @@ local function formatCompactValue(num)
 	end
 end
 
-local function parseValueToken(raw)
+local function parseNumericValue(raw)
 	if type(raw) == "number" then
-		return formatCompactValue(raw)
+		if raw == raw and raw ~= math.huge and raw ~= -math.huge then
+			return raw
+		end
+		return nil
 	end
 	if type(raw) ~= "string" then
 		return nil
@@ -671,7 +686,7 @@ local function parseValueToken(raw)
 			elseif s == "B" then mult = 1e9
 			elseif s == "T" then mult = 1e12
 			end
-			return formatCompactValue(base * mult)
+			return base * mult
 		end
 	end
 
@@ -681,11 +696,19 @@ local function parseValueToken(raw)
 		if base then
 			local s = string.upper(embeddedSuffix)
 			local mult = (s == "K" and 1e3) or (s == "M" and 1e6) or (s == "B" and 1e9) or (s == "T" and 1e12) or 1
-			return formatCompactValue(base * mult)
+			return base * mult
 		end
 	end
 
 	return nil
+end
+
+local function parseValueToken(raw)
+	local num = parseNumericValue(raw)
+	if num == nil then
+		return nil
+	end
+	return formatCompactValue(num)
 end
 
 local function extractItemValue(entry)
@@ -696,56 +719,69 @@ local function extractItemValue(entry)
 
 	local function inspectValueHolder(name, val)
 		if val == nil then
-			return nil
+			return nil, nil
 		end
 		local lowerName = string.lower(tostring(name or ""))
 		if valueKeySet[lowerName] or string.find(lowerName, "value", 1, true) or string.find(lowerName, "worth", 1, true) or string.find(lowerName, "price", 1, true) then
-			return parseValueToken(val)
+			local num = parseNumericValue(val)
+			if num ~= nil then
+				return formatCompactValue(num), num
+			end
 		end
-		return nil
+		return nil, nil
 	end
 
 	for attrName, attrVal in pairs(entry:GetAttributes()) do
-		local found = inspectValueHolder(attrName, attrVal)
+		local found, num = inspectValueHolder(attrName, attrVal)
 		if found then
-			return found
+			return found, num
 		end
 	end
 
 	for _, child in ipairs(entry:GetChildren()) do
 		if child:IsA("NumberValue") or child:IsA("IntValue") or child:IsA("StringValue") then
-			local found = inspectValueHolder(child.Name, child.Value)
+			local found, num = inspectValueHolder(child.Name, child.Value)
 			if found then
-				return found
+				return found, num
 			end
 		end
 	end
 
 	for _, desc in ipairs(entry:GetDescendants()) do
 		for attrName, attrVal in pairs(desc:GetAttributes()) do
-			local found = inspectValueHolder(attrName, attrVal)
+			local found, num = inspectValueHolder(attrName, attrVal)
 			if found then
-				return found
+				return found, num
 			end
 		end
 
 		if desc:IsA("NumberValue") or desc:IsA("IntValue") or desc:IsA("StringValue") then
-			local found = inspectValueHolder(desc.Name, desc.Value)
+			local found, num = inspectValueHolder(desc.Name, desc.Value)
 			if found then
-				return found
+				return found, num
 			end
 		elseif desc:IsA("TextLabel") or desc:IsA("TextButton") then
 			local lowerTxt = string.lower(desc.Text)
 			if string.find(lowerTxt, "val", 1, true) or string.find(lowerTxt, "worth", 1, true) or string.find(lowerTxt, "$", 1, true) then
-				local found = parseValueToken(desc.Text)
+				local found, num = parseValueToken(desc.Text), parseNumericValue(desc.Text)
 				if found then
-					return found
+					return found, num
 				end
 			end
 		end
 	end
 
-	return nil
+	return nil, nil
+end
+
+local function meetsMinValue(numericVal)
+	if not Config.MinValueFilterEnabled then
+		return true
+	end
+	if type(numericVal) ~= "number" then
+		return false
+	end
+	return numericVal >= Config.MinAlertValue
 end
 
 local function formatItemDisplayLabel(rawLabel, itemValue)
@@ -916,6 +952,26 @@ local function tpToSpot(spotPos, labelName, silentStatus)
 		Config.LastStatus = "TP'D TO " .. (labelName or formatCoords(dest))
 		refreshUi()
 	end
+end
+
+local function spawnAtCosmosIsland(reasonLabel)
+	if Config.Unloaded then
+		return
+	end
+	if Config.AutoFarmGood or Config.LoopTpSelectedMatch or Config.LoopTpActiveTargets or Config.LoopTpNearest then
+		return
+	end
+	local hum = getHumanoid()
+	if hum then
+		pcall(function()
+			hum:GetPropertyChangedSignal("Health"):Wait()
+		end)
+	end
+	task.wait(0.25)
+	if Config.Unloaded then
+		return
+	end
+	tpToSpot(COSMOS_ISAND_SPOT, reasonLabel or "COSMOS ISAND")
 end
 
 local function matchEnabledKeyword(text)
@@ -1183,6 +1239,7 @@ local function scanTargetsAndAlert()
 	local bestDist = math.huge
 	local matchedSet = {}
 	local activeMatches = {}
+	local alertMatches = {}
 	local kwEntries = {}
 	local signatureParts = {}
 	local galaxyFound = false
@@ -1205,41 +1262,48 @@ local function scanTargetsAndAlert()
 		end
 		matchedSet[obj] = true
 
-		local itemVal = extractItemValue(obj)
+		local itemVal, numericVal = extractItemValue(obj)
 		local rawName = matchedText or obj.Name
 		local displayText = formatItemDisplayLabel(rawName, itemVal)
 		local dist = (cf.Position - origin).Magnitude
 		local matchKey = getMatchKey(obj, rawName)
 
-		if kw == "galaxy" or string.find(string.lower(tostring(rawName)), "galaxy", 1, true) then
-			galaxyFound = true
-			if not galaxyDetail then
-				galaxyDetail = "GALAXY FOUND: " .. string.upper(displayText)
-			end
-		end
-
-		table.insert(activeMatches, {
+		local entryData = {
 			key = matchKey,
 			obj = obj,
 			kw = kw,
 			rawName = rawName,
 			itemValue = itemVal,
+			numericValue = numericVal,
 			rowText = formatRowValueText(rawName, itemVal),
 			label = displayText,
 			cf = cf,
 			dist = dist,
-		})
+		}
 
-		kwEntries[kw] = kwEntries[kw] or {}
-		table.insert(kwEntries[kw], itemVal and (string.upper(kw) .. " [" .. itemVal .. "]") or string.upper(kw))
+		table.insert(activeMatches, entryData)
 
-		table.insert(signatureParts, string.format("%s:%s:%.0f:%.0f:%.0f", kw, displayText, cf.Position.X, cf.Position.Y, cf.Position.Z))
+		if meetsMinValue(numericVal) then
+			table.insert(alertMatches, entryData)
 
-		if dist < bestDist then
-			bestDist = dist
-			bestCf = cf
-			bestKw = kw
-			bestLabel = displayText
+			if kw == "galaxy" or string.find(string.lower(tostring(rawName)), "galaxy", 1, true) then
+				galaxyFound = true
+				if not galaxyDetail then
+					galaxyDetail = "GALAXY FOUND: " .. string.upper(displayText)
+				end
+			end
+
+			kwEntries[kw] = kwEntries[kw] or {}
+			table.insert(kwEntries[kw], itemVal and (string.upper(kw) .. " [" .. itemVal .. "]") or string.upper(kw))
+
+			table.insert(signatureParts, string.format("%s:%s:%.0f:%.0f:%.0f", kw, displayText, cf.Position.X, cf.Position.Y, cf.Position.Z))
+
+			if dist < bestDist then
+				bestDist = dist
+				bestCf = cf
+				bestKw = kw
+				bestLabel = displayText
+			end
 		end
 	end
 
@@ -1292,7 +1356,7 @@ local function scanTargetsAndAlert()
 		local sig = table.concat(signatureParts, ";")
 		local summary = "FOUND IN SERVER: " .. table.concat(parts, " | ")
 		if sig ~= Config.ClearedSignature then
-			for _, m in ipairs(activeMatches) do
+			for _, m in ipairs(alertMatches) do
 				upsertLastSeenMarker(m.key, m.label, m.cf.Position)
 			end
 			Config.LastAlertText = summary
@@ -1441,6 +1505,26 @@ local function changeAlertDuration(delta)
 	if Config.LastAlertText and Config.AlertExpiresAt > os.clock() then
 		Config.AlertExpiresAt = os.clock() + Config.AlertDuration
 	end
+	saveConfig(true)
+	refreshUi()
+end
+
+local function getMinValueStep(val)
+	local absVal = math.abs(val or 0)
+	if absVal >= 1e8 then return 1e7 end
+	if absVal >= 1e6 then return 1e5 end
+	if absVal >= 1e5 then return 5e4 end
+	if absVal >= 1e4 then return 5000 end
+	if absVal >= 1000 then return 500 end
+	return 100
+end
+
+local function changeMinAlertValue(direction)
+	local step = getMinValueStep(Config.MinAlertValue)
+	if direction < 0 and Config.MinAlertValue == step then
+		step = getMinValueStep(math.max(0, Config.MinAlertValue - 1))
+	end
+	Config.MinAlertValue = math.clamp(Config.MinAlertValue + (direction * step), Config.MinAlertValueFloor, Config.MinAlertValueCap)
 	saveConfig(true)
 	refreshUi()
 end
@@ -1898,7 +1982,7 @@ _G.QuickTpFlyCleanup = cleanupAll
 
 do
 	local frame = Instance.new("Frame")
-	frame.Size = UDim2.fromOffset(272, 842)
+	frame.Size = UDim2.fromOffset(272, 866)
 	frame.Position = UDim2.fromOffset(40, 70)
 	frame.BackgroundColor3 = Color3.fromRGB(14, 14, 14)
 	frame.BorderSizePixel = 1
@@ -2187,8 +2271,7 @@ do
 	loopTpToBtn.Position = UDim2.fromOffset(8, baseY + 26)
 	loopTpToBtn.BorderSizePixel = 1
 	loopTpToBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
-	loopBtnFont = Enum.Font.GothamBold
-	loopTpToBtn.Font = loopBtnFont
+	loopTpToBtn.Font = Enum.Font.GothamBold
 	loopTpToBtn.TextSize = 10
 	loopTpToBtn.Parent = frame
 	track(loopTpToBtn.MouseButton1Click:Connect(function()
@@ -2318,9 +2401,54 @@ do
 		changeSpeed(Config.SpeedStep)
 	end))
 
+	local minValFilterBtn = Instance.new("TextButton")
+	minValFilterBtn.Size = UDim2.new(1, -90, 0, 20)
+	minValFilterBtn.Position = UDim2.fromOffset(8, baseY + 203)
+	minValFilterBtn.BorderSizePixel = 1
+	minValFilterBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
+	minValFilterBtn.Font = Enum.Font.GothamBold
+	minValFilterBtn.TextSize = 9
+	minValFilterBtn.Parent = frame
+	track(minValFilterBtn.MouseButton1Click:Connect(function()
+		Config.MinValueFilterEnabled = not Config.MinValueFilterEnabled
+		Config.LastStatus = "MIN VAL FILTER: " .. (Config.MinValueFilterEnabled and "ON" or "OFF")
+		saveConfig(true)
+		refreshUi()
+	end))
+
+	local minValMinusBtn = Instance.new("TextButton")
+	minValMinusBtn.Size = UDim2.fromOffset(32, 20)
+	minValMinusBtn.Position = UDim2.new(1, -74, 0, baseY + 203)
+	minValMinusBtn.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
+	minValMinusBtn.BorderSizePixel = 1
+	minValMinusBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
+	minValMinusBtn.Font = Enum.Font.GothamBold
+	minValMinusBtn.TextSize = 12
+	minValMinusBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	minValMinusBtn.Text = "-"
+	minValMinusBtn.Parent = frame
+	track(minValMinusBtn.MouseButton1Click:Connect(function()
+		changeMinAlertValue(-1)
+	end))
+
+	local minValPlusBtn = Instance.new("TextButton")
+	minValPlusBtn.Size = UDim2.fromOffset(32, 20)
+	minValPlusBtn.Position = UDim2.new(1, -38, 0, baseY + 203)
+	minValPlusBtn.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
+	minValPlusBtn.BorderSizePixel = 1
+	minValPlusBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
+	minValPlusBtn.Font = Enum.Font.GothamBold
+	minValPlusBtn.TextSize = 12
+	minValPlusBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	minValPlusBtn.Text = "+"
+	minValPlusBtn.Parent = frame
+	track(minValPlusBtn.MouseButton1Click:Connect(function()
+		changeMinAlertValue(1)
+	end))
+
 	local alertCfgLbl = Instance.new("TextLabel")
 	alertCfgLbl.Size = UDim2.new(1, -16, 0, 20)
-	alertCfgLbl.Position = UDim2.fromOffset(8, baseY + 204)
+	alertCfgLbl.Position = UDim2.fromOffset(8, baseY + 226)
 	alertCfgLbl.BackgroundTransparency = 1
 	alertCfgLbl.Font = Enum.Font.GothamBold
 	alertCfgLbl.TextSize = 10
@@ -2330,7 +2458,7 @@ do
 
 	local alertMinusBtn = Instance.new("TextButton")
 	alertMinusBtn.Size = UDim2.fromOffset(32, 20)
-	alertMinusBtn.Position = UDim2.new(1, -74, 0, baseY + 203)
+	alertMinusBtn.Position = UDim2.new(1, -74, 0, baseY + 225)
 	alertMinusBtn.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
 	alertMinusBtn.BorderSizePixel = 1
 	alertMinusBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
@@ -2345,7 +2473,7 @@ do
 
 	local alertPlusBtn = Instance.new("TextButton")
 	alertPlusBtn.Size = UDim2.fromOffset(32, 20)
-	alertPlusBtn.Position = UDim2.new(1, -38, 0, baseY + 203)
+	alertPlusBtn.Position = UDim2.new(1, -38, 0, baseY + 225)
 	alertPlusBtn.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
 	alertPlusBtn.BorderSizePixel = 1
 	alertPlusBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
@@ -2360,7 +2488,7 @@ do
 
 	local clearLastSeenBtn = Instance.new("TextButton")
 	clearLastSeenBtn.Size = UDim2.new(1, -16, 0, 20)
-	clearLastSeenBtn.Position = UDim2.fromOffset(8, baseY + 226)
+	clearLastSeenBtn.Position = UDim2.fromOffset(8, baseY + 248)
 	clearLastSeenBtn.BackgroundColor3 = Color3.fromRGB(36, 16, 16)
 	clearLastSeenBtn.BorderSizePixel = 1
 	clearLastSeenBtn.BorderColor3 = Color3.fromRGB(210, 65, 65)
@@ -2373,7 +2501,7 @@ do
 
 	local clearBannedBtn = Instance.new("TextButton")
 	clearBannedBtn.Size = UDim2.new(1, -16, 0, 20)
-	clearBannedBtn.Position = UDim2.fromOffset(8, baseY + 248)
+	clearBannedBtn.Position = UDim2.fromOffset(8, baseY + 270)
 	clearBannedBtn.BackgroundColor3 = Color3.fromRGB(36, 16, 16)
 	clearBannedBtn.BorderSizePixel = 1
 	clearBannedBtn.BorderColor3 = Color3.fromRGB(210, 65, 65)
@@ -2411,7 +2539,7 @@ do
 		end
 	end
 
-	local bindStartY = baseY + 272
+	local bindStartY = baseY + 294
 	local _, updFlyBind = makeBindRow(bindStartY, "FLY BIND", "Fly", function() return Config.FlyKey end)
 	local _, updAutoFarmBind = makeBindRow(bindStartY + 22, "AUTO FARM BIND", "AutoFarm", function() return Config.AutoFarmKey end)
 	local _, updHopBind = makeBindRow(bindStartY + 44, "SERVER HOP BIND", "Hop", function() return Config.HopKey end)
@@ -2542,6 +2670,10 @@ do
 		layoutBtn.TextColor3 = Config.UseWasdLayout and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(170, 170, 170)
 
 		speedLbl.Text = string.format("SPEED: %d", Config.Speed)
+		local minValFormatted = formatCompactValue(Config.MinAlertValue) or tostring(Config.MinAlertValue)
+		minValFilterBtn.Text = string.format("MIN VAL (%s): %s", minValFormatted, Config.MinValueFilterEnabled and "ON" or "OFF")
+		minValFilterBtn.BackgroundColor3 = Config.MinValueFilterEnabled and Color3.fromRGB(220, 220, 220) or Color3.fromRGB(28, 28, 28)
+		minValFilterBtn.TextColor3 = Config.MinValueFilterEnabled and Color3.fromRGB(14, 14, 14) or Color3.fromRGB(220, 220, 220)
 		alertCfgLbl.Text = string.format("ALERT TIME: %ds", Config.AlertDuration)
 		coordsLbl.Text = "XYZ: " .. formatCoords(getCurrentCoords())
 		statusLbl.Text = Config.LastStatus or (Config.Flying and "MODE: TP FLY ACTIVE" or "MODE: READY")
@@ -2630,18 +2762,25 @@ track(LocalPlayer.CharacterAdded:Connect(function()
 	Config.SavedCameraType = nil
 	Config.SavedCameraSubject = nil
 	destroyCamPart()
-	if Config.Flying then
-		task.defer(function()
+	task.spawn(function()
+		spawnAtCosmosIsland("SPAWN COSMOS ISAND")
+		if not Config.Unloaded and Config.Flying then
 			local root = getRootPart()
 			local hum = getHumanoid()
-			local pos = root and root.Position or Vector3.zero
+			local pos = root and root.Position or COSMOS_ISAND_SPOT
 			Config.HoverPos = pos
 			Config.RootAnchorPos = pos
 			suppressNormalMovement(hum, root, true)
 			syncCameraMode(hum, pos)
-		end)
-	end
+		end
+	end)
 end))
+
+if LocalPlayer.Character then
+	task.spawn(function()
+		spawnAtCosmosIsland("SPAWN COSMOS ISAND")
+	end)
+end
 
 track(RunService.Stepped:Connect(function(_, dt)
 	if not Config.Unloaded then
