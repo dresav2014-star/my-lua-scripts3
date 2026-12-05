@@ -105,6 +105,10 @@ local Config = {
 	KeepThirdPersonZoom = true,
 	UseWasdLayout = false,
 	LoopTpNearest = false,
+	LoopTpActiveTargets = false,
+	LoopTpTargetInterval = 0.75,
+	LastLoopTargetStep = 0,
+	LoopTargetCursor = 1,
 	AutoFarmGood = false,
 	FarmTargets = buildDefaultTargets(),
 	AlertDuration = 5,
@@ -121,6 +125,7 @@ local Config = {
 	FlyKey = Enum.KeyCode.F,
 	StealthKey = Enum.KeyCode.T,
 	LoopTpKey = Enum.KeyCode.Unknown,
+	LoopTpTargetsKey = Enum.KeyCode.Unknown,
 	AutoFarmKey = Enum.KeyCode.Unknown,
 	HopKey = Enum.KeyCode.Unknown,
 	HomeKey = Enum.KeyCode.Unknown,
@@ -164,6 +169,16 @@ local function getOrderedKeywords()
 	end
 	table.sort(list)
 	return list
+end
+
+local function getActiveKeywords()
+	local active = {}
+	for _, kw in ipairs(getOrderedKeywords()) do
+		if Config.FarmTargets[kw] == true then
+			table.insert(active, kw)
+		end
+	end
+	return active
 end
 
 local function normalizeKeyword(raw)
@@ -248,11 +263,13 @@ local function saveConfig(silent)
 		KeepThirdPersonZoom = Config.KeepThirdPersonZoom,
 		UseWasdLayout = Config.UseWasdLayout,
 		LoopTpNearest = Config.LoopTpNearest,
+		LoopTpActiveTargets = Config.LoopTpActiveTargets,
 		AutoFarmGood = Config.AutoFarmGood,
 		FarmTargets = savedTargets,
 		FlyKey = Config.FlyKey.Name,
 		StealthKey = Config.StealthKey.Name,
 		LoopTpKey = Config.LoopTpKey.Name,
+		LoopTpTargetsKey = Config.LoopTpTargetsKey.Name,
 		AutoFarmKey = Config.AutoFarmKey.Name,
 		HopKey = Config.HopKey.Name,
 		HomeKey = Config.HomeKey.Name,
@@ -310,6 +327,9 @@ local function loadConfig()
 	if type(data.LoopTpNearest) == "boolean" then
 		Config.LoopTpNearest = data.LoopTpNearest
 	end
+	if type(data.LoopTpActiveTargets) == "boolean" then
+		Config.LoopTpActiveTargets = data.LoopTpActiveTargets
+	end
 	if type(data.AutoFarmGood) == "boolean" then
 		Config.AutoFarmGood = data.AutoFarmGood
 	end
@@ -328,6 +348,7 @@ local function loadConfig()
 	if data.FlyKey ~= nil then Config.FlyKey = keyCodeFromName(data.FlyKey) end
 	if data.StealthKey ~= nil then Config.StealthKey = keyCodeFromName(data.StealthKey) end
 	if data.LoopTpKey ~= nil then Config.LoopTpKey = keyCodeFromName(data.LoopTpKey) end
+	if data.LoopTpTargetsKey ~= nil then Config.LoopTpTargetsKey = keyCodeFromName(data.LoopTpTargetsKey) end
 	if data.AutoFarmKey ~= nil then Config.AutoFarmKey = keyCodeFromName(data.AutoFarmKey) end
 	if data.HopKey ~= nil then Config.HopKey = keyCodeFromName(data.HopKey) end
 	if data.HomeKey ~= nil then Config.HomeKey = keyCodeFromName(data.HomeKey) end
@@ -955,6 +976,7 @@ local function scanTargetsAndAlert()
 	local bestLabel = nil
 	local bestDist = math.huge
 	local matchedSet = {}
+	local activeMatches = {}
 	local kwEntries = {}
 	local signatureParts = {}
 
@@ -977,13 +999,21 @@ local function scanTargetsAndAlert()
 
 		local itemVal = extractItemValue(obj)
 		local displayText = formatItemDisplayLabel(matchedText or obj.Name, itemVal)
+		local dist = (cf.Position - origin).Magnitude
+
+		table.insert(activeMatches, {
+			obj = obj,
+			kw = kw,
+			label = displayText,
+			cf = cf,
+			dist = dist,
+		})
 
 		kwEntries[kw] = kwEntries[kw] or {}
 		table.insert(kwEntries[kw], itemVal and (string.upper(kw) .. " [" .. itemVal .. "]") or string.upper(kw))
 
 		table.insert(signatureParts, string.format("%s:%s:%.0f:%.0f:%.0f", kw, displayText, cf.Position.X, cf.Position.Y, cf.Position.Z))
 
-		local dist = (cf.Position - origin).Magnitude
 		if dist < bestDist then
 			bestDist = dist
 			bestCf = cf
@@ -1054,7 +1084,7 @@ local function scanTargetsAndAlert()
 		Config.ClearedSignature = nil
 	end
 
-	return bestCf, bestKw, bestLabel, bestDist
+	return bestCf, bestKw, bestLabel, bestDist, activeMatches
 end
 
 local function stepAutoFarmGood()
@@ -1080,6 +1110,48 @@ local function setAutoFarmGood(enabled)
 		stepAutoFarmGood()
 	else
 		Config.LastStatus = "AUTO FARM GOOD: OFF"
+	end
+	saveConfig(true)
+	refreshUi()
+end
+
+local function stepLoopTpActiveTargets(forceNow)
+	if Config.Unloaded or not Config.LoopTpActiveTargets or Config.AutoFarmGood then
+		return
+	end
+	local now = os.clock()
+	if not forceNow and (now - Config.LastLoopTargetStep) < Config.LoopTpTargetInterval then
+		return
+	end
+	Config.LastLoopTargetStep = now
+
+	local _, _, _, _, activeMatches = scanTargetsAndAlert()
+	if not activeMatches or #activeMatches == 0 then
+		Config.LastStatus = "LOOP TO: NO ACTIVE MATCHES"
+		return
+	end
+
+	if Config.LoopTargetCursor > #activeMatches then
+		Config.LoopTargetCursor = 1
+	end
+	local entry = activeMatches[Config.LoopTargetCursor]
+	Config.LoopTargetCursor += 1
+
+	local dest = entry.cf:PointToWorldSpace(FARM_TARGET_OFFSET)
+	tpToSpot(dest, entry.label, true)
+	Config.LastStatus = string.format("LOOP TO [%s]: %s (%.0f)", string.upper(entry.kw), entry.label, entry.dist)
+end
+
+local function setLoopTpActiveTargets(enabled)
+	Config.LoopTpActiveTargets = enabled == true
+	if Config.LoopTpActiveTargets then
+		if not Config.Flying then
+			setFlying(true)
+		end
+		Config.LastLoopTargetStep = 0
+		stepLoopTpActiveTargets(true)
+	else
+		Config.LastStatus = "LOOP TP TO: OFF"
 	end
 	saveConfig(true)
 	refreshUi()
@@ -1217,7 +1289,7 @@ local function getNearestPlayerTarget()
 end
 
 local function stepLoopTpNearest()
-	if Config.Unloaded or not Config.LoopTpNearest or Config.AutoFarmGood then
+	if Config.Unloaded or not Config.LoopTpNearest or Config.AutoFarmGood or Config.LoopTpActiveTargets then
 		return
 	end
 	local targetPlr, targetRoot, dist = getNearestPlayerTarget()
@@ -1497,6 +1569,7 @@ local function cleanupAll()
 	Config.Unloaded = true
 	Config.Flying = false
 	Config.LoopTpNearest = false
+	Config.LoopTpActiveTargets = false
 	Config.AutoFarmGood = false
 	Config.HoverPos = nil
 	Config.RootAnchorPos = nil
@@ -1525,7 +1598,7 @@ _G.QuickTpFlyCleanup = cleanupAll
 
 do
 	local frame = Instance.new("Frame")
-	frame.Size = UDim2.fromOffset(256, 696)
+	frame.Size = UDim2.fromOffset(256, 738)
 	frame.Position = UDim2.fromOffset(40, 70)
 	frame.BackgroundColor3 = Color3.fromRGB(14, 14, 14)
 	frame.BorderSizePixel = 1
@@ -1642,9 +1715,22 @@ do
 
 	rebuildKeywordGrid()
 
+	local activeSummaryLbl = Instance.new("TextLabel")
+	activeSummaryLbl.Size = UDim2.new(1, -16, 0, 16)
+	activeSummaryLbl.Position = UDim2.fromOffset(8, 155)
+	activeSummaryLbl.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+	activeSummaryLbl.BorderSizePixel = 1
+	activeSummaryLbl.BorderColor3 = Color3.fromRGB(70, 70, 70)
+	activeSummaryLbl.Font = Enum.Font.GothamBold
+	activeSummaryLbl.TextSize = 8
+	activeSummaryLbl.TextXAlignment = Enum.TextXAlignment.Left
+	activeSummaryLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	activeSummaryLbl.TextColor3 = Color3.fromRGB(165, 225, 165)
+	activeSummaryLbl.Parent = frame
+
 	local kwInput = Instance.new("TextBox")
 	kwInput.Size = UDim2.new(1, -66, 0, 20)
-	kwInput.Position = UDim2.fromOffset(8, 156)
+	kwInput.Position = UDim2.fromOffset(8, 174)
 	kwInput.BackgroundColor3 = Color3.fromRGB(22, 22, 22)
 	kwInput.BorderSizePixel = 1
 	kwInput.BorderColor3 = Color3.fromRGB(110, 110, 110)
@@ -1659,7 +1745,7 @@ do
 
 	local addKwBtn = Instance.new("TextButton")
 	addKwBtn.Size = UDim2.fromOffset(52, 20)
-	addKwBtn.Position = UDim2.new(1, -56, 0, 156)
+	addKwBtn.Position = UDim2.new(1, -56, 0, 174)
 	addKwBtn.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
 	addKwBtn.BorderSizePixel = 1
 	addKwBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
@@ -1687,7 +1773,7 @@ do
 		end
 	end))
 
-	local baseY = 182
+	local baseY = 200
 
 	local hopBtn = Instance.new("TextButton")
 	hopBtn.Size = UDim2.new(1, -16, 0, 22)
@@ -1702,9 +1788,21 @@ do
 	hopBtn.Parent = frame
 	track(hopBtn.MouseButton1Click:Connect(serverHopRandom))
 
+	local loopTpToBtn = Instance.new("TextButton")
+	loopTpToBtn.Size = UDim2.new(1, -16, 0, 22)
+	loopTpToBtn.Position = UDim2.fromOffset(8, baseY + 26)
+	loopTpToBtn.BorderSizePixel = 1
+	loopTpToBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
+	loopTpToBtn.Font = Enum.Font.GothamBold
+	loopTpToBtn.TextSize = 10
+	loopTpToBtn.Parent = frame
+	track(loopTpToBtn.MouseButton1Click:Connect(function()
+		setLoopTpActiveTargets(not Config.LoopTpActiveTargets)
+	end))
+
 	local loopTpBtn = Instance.new("TextButton")
 	loopTpBtn.Size = UDim2.new(1, -16, 0, 22)
-	loopTpBtn.Position = UDim2.fromOffset(8, baseY + 26)
+	loopTpBtn.Position = UDim2.fromOffset(8, baseY + 52)
 	loopTpBtn.BorderSizePixel = 1
 	loopTpBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
 	loopTpBtn.Font = Enum.Font.GothamBold
@@ -1716,7 +1814,7 @@ do
 
 	local stealthBtn = Instance.new("TextButton")
 	stealthBtn.Size = UDim2.new(1, -16, 0, 22)
-	stealthBtn.Position = UDim2.fromOffset(8, baseY + 52)
+	stealthBtn.Position = UDim2.fromOffset(8, baseY + 78)
 	stealthBtn.BorderSizePixel = 1
 	stealthBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
 	stealthBtn.Font = Enum.Font.GothamBold
@@ -1728,7 +1826,7 @@ do
 
 	local zoomBtn = Instance.new("TextButton")
 	zoomBtn.Size = UDim2.new(1, -16, 0, 22)
-	zoomBtn.Position = UDim2.fromOffset(8, baseY + 78)
+	zoomBtn.Position = UDim2.fromOffset(8, baseY + 104)
 	zoomBtn.BorderSizePixel = 1
 	zoomBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
 	zoomBtn.Font = Enum.Font.GothamBold
@@ -1743,7 +1841,7 @@ do
 
 	local layoutBtn = Instance.new("TextButton")
 	layoutBtn.Size = UDim2.new(1, -16, 0, 22)
-	layoutBtn.Position = UDim2.fromOffset(8, baseY + 104)
+	layoutBtn.Position = UDim2.fromOffset(8, baseY + 130)
 	layoutBtn.BorderSizePixel = 1
 	layoutBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
 	layoutBtn.Font = Enum.Font.GothamBold
@@ -1757,7 +1855,7 @@ do
 
 	local homeBtn = Instance.new("TextButton")
 	homeBtn.Size = UDim2.new(0.5, -10, 0, 22)
-	homeBtn.Position = UDim2.fromOffset(8, baseY + 130)
+	homeBtn.Position = UDim2.fromOffset(8, baseY + 156)
 	homeBtn.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
 	homeBtn.BorderSizePixel = 1
 	homeBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
@@ -1772,7 +1870,7 @@ do
 
 	local cosmosBtn = Instance.new("TextButton")
 	cosmosBtn.Size = UDim2.new(0.5, -10, 0, 22)
-	cosmosBtn.Position = UDim2.new(0.5, 2, 0, baseY + 130)
+	cosmosBtn.Position = UDim2.new(0.5, 2, 0, baseY + 156)
 	cosmosBtn.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
 	cosmosBtn.BorderSizePixel = 1
 	cosmosBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
@@ -1787,7 +1885,7 @@ do
 
 	local speedLbl = Instance.new("TextLabel")
 	speedLbl.Size = UDim2.new(1, -16, 0, 20)
-	speedLbl.Position = UDim2.fromOffset(8, baseY + 156)
+	speedLbl.Position = UDim2.fromOffset(8, baseY + 182)
 	speedLbl.BackgroundTransparency = 1
 	speedLbl.Font = Enum.Font.GothamBold
 	speedLbl.TextSize = 11
@@ -1797,7 +1895,7 @@ do
 
 	local minusBtn = Instance.new("TextButton")
 	minusBtn.Size = UDim2.fromOffset(32, 20)
-	minusBtn.Position = UDim2.new(1, -74, 0, baseY + 155)
+	minusBtn.Position = UDim2.new(1, -74, 0, baseY + 181)
 	minusBtn.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
 	minusBtn.BorderSizePixel = 1
 	minusBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
@@ -1812,7 +1910,7 @@ do
 
 	local plusBtn = Instance.new("TextButton")
 	plusBtn.Size = UDim2.fromOffset(32, 20)
-	plusBtn.Position = UDim2.new(1, -38, 0, baseY + 155)
+	plusBtn.Position = UDim2.new(1, -38, 0, baseY + 181)
 	plusBtn.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
 	plusBtn.BorderSizePixel = 1
 	plusBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
@@ -1827,7 +1925,7 @@ do
 
 	local alertCfgLbl = Instance.new("TextLabel")
 	alertCfgLbl.Size = UDim2.new(1, -16, 0, 20)
-	alertCfgLbl.Position = UDim2.fromOffset(8, baseY + 178)
+	alertCfgLbl.Position = UDim2.fromOffset(8, baseY + 204)
 	alertCfgLbl.BackgroundTransparency = 1
 	alertCfgLbl.Font = Enum.Font.GothamBold
 	alertCfgLbl.TextSize = 10
@@ -1837,7 +1935,7 @@ do
 
 	local alertMinusBtn = Instance.new("TextButton")
 	alertMinusBtn.Size = UDim2.fromOffset(32, 20)
-	alertMinusBtn.Position = UDim2.new(1, -74, 0, baseY + 177)
+	alertMinusBtn.Position = UDim2.new(1, -74, 0, baseY + 203)
 	alertMinusBtn.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
 	alertMinusBtn.BorderSizePixel = 1
 	alertMinusBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
@@ -1852,7 +1950,7 @@ do
 
 	local alertPlusBtn = Instance.new("TextButton")
 	alertPlusBtn.Size = UDim2.fromOffset(32, 20)
-	alertPlusBtn.Position = UDim2.new(1, -38, 0, baseY + 177)
+	alertPlusBtn.Position = UDim2.new(1, -38, 0, baseY + 203)
 	alertPlusBtn.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
 	alertPlusBtn.BorderSizePixel = 1
 	alertPlusBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
@@ -1867,7 +1965,7 @@ do
 
 	local clearLastSeenBtn = Instance.new("TextButton")
 	clearLastSeenBtn.Size = UDim2.new(1, -16, 0, 20)
-	clearLastSeenBtn.Position = UDim2.fromOffset(8, baseY + 200)
+	clearLastSeenBtn.Position = UDim2.fromOffset(8, baseY + 226)
 	clearLastSeenBtn.BackgroundColor3 = Color3.fromRGB(36, 16, 16)
 	clearLastSeenBtn.BorderSizePixel = 1
 	clearLastSeenBtn.BorderColor3 = Color3.fromRGB(210, 65, 65)
@@ -1906,20 +2004,21 @@ do
 		end
 	end
 
-	local bindStartY = baseY + 224
+	local bindStartY = baseY + 250
 	local _, updFlyBind = makeBindRow(bindStartY, "FLY BIND", "Fly", function() return Config.FlyKey end)
 	local _, updAutoFarmBind = makeBindRow(bindStartY + 22, "AUTO FARM BIND", "AutoFarm", function() return Config.AutoFarmKey end)
 	local _, updHopBind = makeBindRow(bindStartY + 44, "SERVER HOP BIND", "Hop", function() return Config.HopKey end)
-	local _, updLoopTpBind = makeBindRow(bindStartY + 66, "LOOP TP BIND", "LoopTp", function() return Config.LoopTpKey end)
-	local _, updStealthBind = makeBindRow(bindStartY + 88, "ROOT ANCHOR BIND", "Stealth", function() return Config.StealthKey end)
-	local _, updHomeBind = makeBindRow(bindStartY + 110, "HOME BIND", "Home", function() return Config.HomeKey end)
-	local _, updCosmosBind = makeBindRow(bindStartY + 132, "COSMOS ISAND BIND", "Cosmos", function() return Config.CosmosKey end)
-	local _, updUpBind = makeBindRow(bindStartY + 154, "SPEED + BIND", "Up", function() return Config.SpeedUpKey end)
-	local _, updDownBind = makeBindRow(bindStartY + 176, "SPEED - BIND", "Down", function() return Config.SpeedDownKey end)
+	local _, updLoopTargetsBind = makeBindRow(bindStartY + 66, "LOOP TP TO BIND", "LoopTpTargets", function() return Config.LoopTpTargetsKey end)
+	local _, updLoopTpBind = makeBindRow(bindStartY + 88, "LOOP NEAREST BIND", "LoopTp", function() return Config.LoopTpKey end)
+	local _, updStealthBind = makeBindRow(bindStartY + 110, "ROOT ANCHOR BIND", "Stealth", function() return Config.StealthKey end)
+	local _, updHomeBind = makeBindRow(bindStartY + 132, "HOME BIND", "Home", function() return Config.HomeKey end)
+	local _, updCosmosBind = makeBindRow(bindStartY + 154, "COSMOS ISAND BIND", "Cosmos", function() return Config.CosmosKey end)
+	local _, updUpBind = makeBindRow(bindStartY + 176, "SPEED + BIND", "Up", function() return Config.SpeedUpKey end)
+	local _, updDownBind = makeBindRow(bindStartY + 198, "SPEED - BIND", "Down", function() return Config.SpeedDownKey end)
 
 	local saveCfgBtn = Instance.new("TextButton")
 	saveCfgBtn.Size = UDim2.new(1, -16, 0, 20)
-	saveCfgBtn.Position = UDim2.fromOffset(8, bindStartY + 200)
+	saveCfgBtn.Position = UDim2.fromOffset(8, bindStartY + 222)
 	saveCfgBtn.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
 	saveCfgBtn.BorderSizePixel = 1
 	saveCfgBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
@@ -1934,7 +2033,7 @@ do
 
 	local coordsLbl = Instance.new("TextLabel")
 	coordsLbl.Size = UDim2.new(1, -76, 0, 18)
-	coordsLbl.Position = UDim2.fromOffset(8, bindStartY + 224)
+	coordsLbl.Position = UDim2.fromOffset(8, bindStartY + 246)
 	coordsLbl.BackgroundTransparency = 1
 	coordsLbl.Font = Enum.Font.RobotoMono
 	coordsLbl.TextSize = 9
@@ -1944,7 +2043,7 @@ do
 
 	local copyCoordsBtn = Instance.new("TextButton")
 	copyCoordsBtn.Size = UDim2.fromOffset(62, 18)
-	copyCoordsBtn.Position = UDim2.new(1, -70, 0, bindStartY + 224)
+	copyCoordsBtn.Position = UDim2.new(1, -70, 0, bindStartY + 246)
 	copyCoordsBtn.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
 	copyCoordsBtn.BorderSizePixel = 1
 	copyCoordsBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
@@ -1957,7 +2056,7 @@ do
 
 	local statusLbl = Instance.new("TextLabel")
 	statusLbl.Size = UDim2.new(1, -16, 0, 16)
-	statusLbl.Position = UDim2.fromOffset(8, bindStartY + 248)
+	statusLbl.Position = UDim2.fromOffset(8, bindStartY + 268)
 	statusLbl.BackgroundTransparency = 1
 	statusLbl.Font = Enum.Font.GothamBold
 	statusLbl.TextSize = 9
@@ -1977,14 +2076,29 @@ do
 		autoFarmBtn.BackgroundColor3 = Config.AutoFarmGood and Color3.fromRGB(240, 240, 240) or Color3.fromRGB(28, 28, 28)
 		autoFarmBtn.TextColor3 = Config.AutoFarmGood and Color3.fromRGB(12, 12, 12) or Color3.fromRGB(220, 220, 220)
 
+		local activeKwUpper = {}
 		for kw, tBtn in pairs(keywordButtons) do
 			if tBtn and tBtn.Parent then
 				local active = Config.FarmTargets[kw] == true
+				if active then
+					table.insert(activeKwUpper, string.upper(kw))
+				end
 				tBtn.Text = string.upper(kw) .. ": " .. (active and "ON" or "OFF")
 				tBtn.BackgroundColor3 = active and Color3.fromRGB(220, 220, 220) or Color3.fromRGB(22, 22, 22)
 				tBtn.TextColor3 = active and Color3.fromRGB(14, 14, 14) or Color3.fromRGB(145, 145, 145)
 			end
 		end
+
+		local activeModes = {}
+		if Config.Flying then table.insert(activeModes, "FLY") end
+		if Config.AutoFarmGood then table.insert(activeModes, "FARM") end
+		if Config.LoopTpActiveTargets then table.insert(activeModes, "LOOP TO") end
+		if Config.LoopTpNearest then table.insert(activeModes, "LOOP NEAR") end
+		if Config.StealthMode then table.insert(activeModes, "ANCHOR") end
+
+		local kwText = (#activeKwUpper > 0) and table.concat(activeKwUpper, ", ") or "NONE"
+		local modeText = (#activeModes > 0) and (" | " .. table.concat(activeModes, ", ")) or ""
+		activeSummaryLbl.Text = "ACTIVE ON: " .. kwText .. modeText
 
 		if AlertGui and AlertGui.Parent then
 			local remaining = Config.AlertExpiresAt - os.clock()
@@ -1998,6 +2112,10 @@ do
 		end
 
 		hopBtn.Text = Config.Hopping and "HOPPING..." or "SERVER HOP (RANDOM)"
+
+		loopTpToBtn.Text = Config.LoopTpActiveTargets and "LOOP TP TO ACTIVE: ON" or "LOOP TP TO ACTIVE: OFF"
+		loopTpToBtn.BackgroundColor3 = Config.LoopTpActiveTargets and Color3.fromRGB(240, 240, 240) or Color3.fromRGB(28, 28, 28)
+		loopTpToBtn.TextColor3 = Config.LoopTpActiveTargets and Color3.fromRGB(12, 12, 12) or Color3.fromRGB(220, 220, 220)
 
 		loopTpBtn.Text = Config.LoopTpNearest and "LOOP TP NEAREST: ON" or "LOOP TP NEAREST: OFF"
 		loopTpBtn.BackgroundColor3 = Config.LoopTpNearest and Color3.fromRGB(240, 240, 240) or Color3.fromRGB(28, 28, 28)
@@ -2022,6 +2140,7 @@ do
 		updFlyBind()
 		updAutoFarmBind()
 		updHopBind()
+		updLoopTargetsBind()
 		updLoopTpBind()
 		updStealthBind()
 		updHomeBind()
@@ -2045,6 +2164,8 @@ track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 			Config.AutoFarmKey = chosen
 		elseif Config.ListeningFor == "Hop" then
 			Config.HopKey = chosen
+		elseif Config.ListeningFor == "LoopTpTargets" then
+			Config.LoopTpTargetsKey = chosen
 		elseif Config.ListeningFor == "LoopTp" then
 			Config.LoopTpKey = chosen
 		elseif Config.ListeningFor == "Stealth" then
@@ -2074,6 +2195,8 @@ track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 		setAutoFarmGood(not Config.AutoFarmGood)
 	elseif Config.HopKey ~= Enum.KeyCode.Unknown and input.KeyCode == Config.HopKey then
 		serverHopRandom()
+	elseif Config.LoopTpTargetsKey ~= Enum.KeyCode.Unknown and input.KeyCode == Config.LoopTpTargetsKey then
+		setLoopTpActiveTargets(not Config.LoopTpActiveTargets)
 	elseif Config.LoopTpKey ~= Enum.KeyCode.Unknown and input.KeyCode == Config.LoopTpKey then
 		setLoopTpNearest(not Config.LoopTpNearest)
 	elseif Config.StealthKey ~= Enum.KeyCode.Unknown and input.KeyCode == Config.StealthKey then
@@ -2127,10 +2250,12 @@ track(RunService.Heartbeat:Connect(function(dt)
 	pcall(stepLoopTpNearest)
 
 	local now = os.clock()
-	if Config.AutoFarmGood or (now - lastScanTick) >= 0.5 then
+	if Config.AutoFarmGood or Config.LoopTpActiveTargets or (now - lastScanTick) >= 0.5 then
 		lastScanTick = now
 		if Config.AutoFarmGood then
 			pcall(stepAutoFarmGood)
+		elseif Config.LoopTpActiveTargets then
+			pcall(stepLoopTpActiveTargets, false)
 		else
 			pcall(scanTargetsAndAlert)
 		end
