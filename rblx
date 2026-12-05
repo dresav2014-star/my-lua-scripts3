@@ -106,11 +106,14 @@ local Config = {
 	UseWasdLayout = false,
 	LoopTpNearest = false,
 	LoopTpActiveTargets = false,
+	LoopTpSelectedMatch = false,
+	SelectedLoopMatchKey = nil,
 	LoopTpTargetInterval = 0.75,
 	LastLoopTargetStep = 0,
 	LoopTargetCursor = 1,
 	AutoFarmGood = false,
 	FarmTargets = buildDefaultTargets(),
+	LatestActiveMatches = {},
 	AlertDuration = 5,
 	MinAlertDuration = 1,
 	MaxAlertDuration = 30,
@@ -169,16 +172,6 @@ local function getOrderedKeywords()
 	end
 	table.sort(list)
 	return list
-end
-
-local function getActiveKeywords()
-	local active = {}
-	for _, kw in ipairs(getOrderedKeywords()) do
-		if Config.FarmTargets[kw] == true then
-			table.insert(active, kw)
-		end
-	end
-	return active
 end
 
 local function normalizeKeyword(raw)
@@ -564,6 +557,12 @@ local function formatItemDisplayLabel(rawLabel, itemValue)
 		return string.format("%s [VAL: %s]", base, itemValue)
 	end
 	return base
+end
+
+local function formatRowValueText(rawLabel, itemValue)
+	local base = tostring(rawLabel or "UNKNOWN")
+	local valStr = (itemValue and itemValue ~= "") and tostring(itemValue) or "N/A"
+	return string.format("%s (value : %s)", base, valStr)
 end
 
 local function applyZoomSettings(active)
@@ -969,6 +968,18 @@ local function syncHighlights(matchedSet)
 	end
 end
 
+local function getMatchKey(obj, label)
+	if obj and obj.Parent then
+		local ok, id = pcall(function()
+			return obj:GetDebugId()
+		end)
+		if ok and id and tostring(id) ~= "" then
+			return "OBJ:" .. tostring(id)
+		end
+	end
+	return "LBL:" .. tostring(label or "UNKNOWN")
+end
+
 local function scanTargetsAndAlert()
 	local origin = getCurrentCoords()
 	local bestCf = nil
@@ -998,12 +1009,18 @@ local function scanTargetsAndAlert()
 		matchedSet[obj] = true
 
 		local itemVal = extractItemValue(obj)
-		local displayText = formatItemDisplayLabel(matchedText or obj.Name, itemVal)
+		local rawName = matchedText or obj.Name
+		local displayText = formatItemDisplayLabel(rawName, itemVal)
 		local dist = (cf.Position - origin).Magnitude
+		local matchKey = getMatchKey(obj, rawName)
 
 		table.insert(activeMatches, {
+			key = matchKey,
 			obj = obj,
 			kw = kw,
+			rawName = rawName,
+			itemValue = itemVal,
+			rowText = formatRowValueText(rawName, itemVal),
 			label = displayText,
 			cf = cf,
 			dist = dist,
@@ -1040,6 +1057,14 @@ local function scanTargetsAndAlert()
 		end
 	end
 
+	table.sort(activeMatches, function(a, b)
+		if a.dist ~= b.dist then
+			return a.dist < b.dist
+		end
+		return tostring(a.rowText) < tostring(b.rowText)
+	end)
+	Config.LatestActiveMatches = activeMatches
+
 	syncHighlights(matchedSet)
 
 	local parts = {}
@@ -1062,14 +1087,8 @@ local function scanTargetsAndAlert()
 		local sig = table.concat(signatureParts, ";")
 		local summary = "FOUND IN SERVER: " .. table.concat(parts, " | ")
 		if sig ~= Config.ClearedSignature then
-			for obj in pairs(matchedSet) do
-				local kw, matchedText = getEntryLabelAndMatch(obj)
-				local cf = getObjectCFrame(obj)
-				if kw and cf then
-					local itemVal = extractItemValue(obj)
-					local displayText = formatItemDisplayLabel(matchedText or obj.Name, itemVal)
-					upsertLastSeenMarker(tostring(obj:GetDebugId()), displayText, cf.Position)
-				end
+			for _, m in ipairs(activeMatches) do
+				upsertLastSeenMarker(m.key, m.label, m.cf.Position)
 			end
 			Config.LastAlertText = summary
 			if sig ~= Config.LastSeenSignature then
@@ -1115,8 +1134,61 @@ local function setAutoFarmGood(enabled)
 	refreshUi()
 end
 
+local function stepLoopTpSelectedMatch(forceNow)
+	if Config.Unloaded or not Config.LoopTpSelectedMatch or Config.AutoFarmGood then
+		return
+	end
+	local now = os.clock()
+	if not forceNow and (now - Config.LastLoopTargetStep) < Config.LoopTpTargetInterval then
+		return
+	end
+	Config.LastLoopTargetStep = now
+
+	local _, _, _, _, activeMatches = scanTargetsAndAlert()
+	local chosen = nil
+	for _, m in ipairs(activeMatches) do
+		if m.key == Config.SelectedLoopMatchKey then
+			chosen = m
+			break
+		end
+	end
+
+	if not chosen then
+		Config.LastStatus = "LOOP TO: CHOSEN ITEM GONE"
+		return
+	end
+
+	local dest = chosen.cf:PointToWorldSpace(FARM_TARGET_OFFSET)
+	tpToSpot(dest, chosen.label, true)
+	Config.LastStatus = string.format("LOOP TO: %s (%.0f)", chosen.rowText, chosen.dist)
+end
+
+local function toggleLoopTpToMatch(matchEntry)
+	if not matchEntry then
+		return
+	end
+	if Config.LoopTpSelectedMatch and Config.SelectedLoopMatchKey == matchEntry.key then
+		Config.LoopTpSelectedMatch = false
+		Config.SelectedLoopMatchKey = nil
+		Config.LastStatus = "LOOP TP TO: OFF"
+		refreshUi()
+		return
+	end
+
+	Config.LoopTpSelectedMatch = true
+	Config.SelectedLoopMatchKey = matchEntry.key
+	Config.LoopTpActiveTargets = false
+	Config.LoopTpNearest = false
+	if not Config.Flying then
+		setFlying(true)
+	end
+	Config.LastLoopTargetStep = 0
+	stepLoopTpSelectedMatch(true)
+	refreshUi()
+end
+
 local function stepLoopTpActiveTargets(forceNow)
-	if Config.Unloaded or not Config.LoopTpActiveTargets or Config.AutoFarmGood then
+	if Config.Unloaded or not Config.LoopTpActiveTargets or Config.AutoFarmGood or Config.LoopTpSelectedMatch then
 		return
 	end
 	local now = os.clock()
@@ -1145,6 +1217,8 @@ end
 local function setLoopTpActiveTargets(enabled)
 	Config.LoopTpActiveTargets = enabled == true
 	if Config.LoopTpActiveTargets then
+		Config.LoopTpSelectedMatch = false
+		Config.SelectedLoopMatchKey = nil
 		if not Config.Flying then
 			setFlying(true)
 		end
@@ -1289,7 +1363,7 @@ local function getNearestPlayerTarget()
 end
 
 local function stepLoopTpNearest()
-	if Config.Unloaded or not Config.LoopTpNearest or Config.AutoFarmGood or Config.LoopTpActiveTargets then
+	if Config.Unloaded or not Config.LoopTpNearest or Config.AutoFarmGood or Config.LoopTpActiveTargets or Config.LoopTpSelectedMatch then
 		return
 	end
 	local targetPlr, targetRoot, dist = getNearestPlayerTarget()
@@ -1306,6 +1380,8 @@ end
 local function setLoopTpNearest(enabled)
 	Config.LoopTpNearest = enabled == true
 	if Config.LoopTpNearest then
+		Config.LoopTpSelectedMatch = false
+		Config.SelectedLoopMatchKey = nil
 		stepLoopTpNearest()
 	else
 		Config.LastStatus = "LOOP TP: OFF"
@@ -1570,6 +1646,8 @@ local function cleanupAll()
 	Config.Flying = false
 	Config.LoopTpNearest = false
 	Config.LoopTpActiveTargets = false
+	Config.LoopTpSelectedMatch = false
+	Config.SelectedLoopMatchKey = nil
 	Config.AutoFarmGood = false
 	Config.HoverPos = nil
 	Config.RootAnchorPos = nil
@@ -1598,7 +1676,7 @@ _G.QuickTpFlyCleanup = cleanupAll
 
 do
 	local frame = Instance.new("Frame")
-	frame.Size = UDim2.fromOffset(256, 738)
+	frame.Size = UDim2.fromOffset(272, 818)
 	frame.Position = UDim2.fromOffset(40, 70)
 	frame.BackgroundColor3 = Color3.fromRGB(14, 14, 14)
 	frame.BorderSizePixel = 1
@@ -1667,7 +1745,7 @@ do
 	targetTitleLbl.Parent = frame
 
 	local keywordScroll = Instance.new("ScrollingFrame")
-	keywordScroll.Size = UDim2.new(1, -16, 0, 58)
+	keywordScroll.Size = UDim2.new(1, -16, 0, 56)
 	keywordScroll.Position = UDim2.fromOffset(8, 95)
 	keywordScroll.BackgroundColor3 = Color3.fromRGB(18, 18, 18)
 	keywordScroll.BorderSizePixel = 1
@@ -1715,22 +1793,108 @@ do
 
 	rebuildKeywordGrid()
 
-	local activeSummaryLbl = Instance.new("TextLabel")
-	activeSummaryLbl.Size = UDim2.new(1, -16, 0, 16)
-	activeSummaryLbl.Position = UDim2.fromOffset(8, 155)
-	activeSummaryLbl.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
-	activeSummaryLbl.BorderSizePixel = 1
-	activeSummaryLbl.BorderColor3 = Color3.fromRGB(70, 70, 70)
-	activeSummaryLbl.Font = Enum.Font.GothamBold
-	activeSummaryLbl.TextSize = 8
-	activeSummaryLbl.TextXAlignment = Enum.TextXAlignment.Left
-	activeSummaryLbl.TextTruncate = Enum.TextTruncate.AtEnd
-	activeSummaryLbl.TextColor3 = Color3.fromRGB(165, 225, 165)
-	activeSummaryLbl.Parent = frame
+	local activeListTitleLbl = Instance.new("TextLabel")
+	activeListTitleLbl.Size = UDim2.new(1, -16, 0, 14)
+	activeListTitleLbl.Position = UDim2.fromOffset(8, 153)
+	activeListTitleLbl.BackgroundTransparency = 1
+	activeListTitleLbl.Font = Enum.Font.GothamBold
+	activeListTitleLbl.TextSize = 9
+	activeListTitleLbl.TextXAlignment = Enum.TextXAlignment.Left
+	activeListTitleLbl.TextColor3 = Color3.fromRGB(220, 165, 165)
+	activeListTitleLbl.Text = "ACTIVE MATCHES (CHOOSE OR LOOP TP)"
+	activeListTitleLbl.Parent = frame
+
+	local activeMatchScroll = Instance.new("ScrollingFrame")
+	activeMatchScroll.Size = UDim2.new(1, -16, 0, 74)
+	activeMatchScroll.Position = UDim2.fromOffset(8, 168)
+	activeMatchScroll.BackgroundColor3 = Color3.fromRGB(18, 18, 18)
+	activeMatchScroll.BorderSizePixel = 1
+	activeMatchScroll.BorderColor3 = Color3.fromRGB(90, 90, 90)
+	activeMatchScroll.ScrollBarThickness = 4
+	activeMatchScroll.CanvasSize = UDim2.fromOffset(0, 0)
+	activeMatchScroll.Parent = frame
+
+	local lastRenderedMatchSignature = nil
+
+	local function rebuildActiveMatchList()
+		local matches = Config.LatestActiveMatches or {}
+		local sigParts = { tostring(Config.LoopTpSelectedMatch), tostring(Config.SelectedLoopMatchKey) }
+		for _, m in ipairs(matches) do
+			table.insert(sigParts, tostring(m.key) .. "|" .. tostring(m.rowText) .. "|" .. tostring(math.floor(m.dist or 0)))
+		end
+		local sig = table.concat(sigParts, ";")
+		if sig == lastRenderedMatchSignature then
+			return
+		end
+		lastRenderedMatchSignature = sig
+
+		for _, child in ipairs(activeMatchScroll:GetChildren()) do
+			if child:IsA("Frame") or child:IsA("TextLabel") then
+				child:Destroy()
+			end
+		end
+
+		if #matches == 0 then
+			activeMatchScroll.CanvasSize = UDim2.fromOffset(0, 22)
+			local emptyLbl = Instance.new("TextLabel")
+			emptyLbl.Size = UDim2.new(1, -8, 0, 20)
+			emptyLbl.Position = UDim2.fromOffset(4, 2)
+			emptyLbl.BackgroundTransparency = 1
+			emptyLbl.Font = Enum.Font.Gotham
+			emptyLbl.TextSize = 9
+			emptyLbl.TextXAlignment = Enum.TextXAlignment.Left
+			emptyLbl.TextColor3 = Color3.fromRGB(135, 135, 135)
+			emptyLbl.Text = "NO ACTIVE MATCHES IN SERVER"
+			emptyLbl.Parent = activeMatchScroll
+			return
+		end
+
+		activeMatchScroll.CanvasSize = UDim2.fromOffset(0, (#matches * 22) + 4)
+		for idx, matchEntry in ipairs(matches) do
+			local rowY = 2 + ((idx - 1) * 22)
+			local isLocked = Config.LoopTpSelectedMatch and Config.SelectedLoopMatchKey == matchEntry.key
+
+			local rowFrame = Instance.new("Frame")
+			rowFrame.Size = UDim2.new(1, -8, 0, 20)
+			rowFrame.Position = UDim2.fromOffset(4, rowY)
+			rowFrame.BackgroundColor3 = isLocked and Color3.fromRGB(36, 22, 22) or Color3.fromRGB(24, 24, 24)
+			rowFrame.BorderSizePixel = 1
+			rowFrame.BorderColor3 = isLocked and Color3.fromRGB(235, 65, 65) or Color3.fromRGB(75, 75, 75)
+			rowFrame.Parent = activeMatchScroll
+
+			local itemLbl = Instance.new("TextLabel")
+			itemLbl.Size = UDim2.new(1, -82, 1, 0)
+			itemLbl.Position = UDim2.fromOffset(4, 0)
+			itemLbl.BackgroundTransparency = 1
+			itemLbl.Font = Enum.Font.GothamBold
+			itemLbl.TextSize = 9
+			itemLbl.TextXAlignment = Enum.TextXAlignment.Left
+			itemLbl.TextTruncate = Enum.TextTruncate.AtEnd
+			itemLbl.TextColor3 = Color3.fromRGB(240, 240, 240)
+			itemLbl.Text = matchEntry.rowText
+			itemLbl.Parent = rowFrame
+
+			local loopBtn = Instance.new("TextButton")
+			loopBtn.Size = UDim2.fromOffset(76, 16)
+			loopBtn.Position = UDim2.new(1, -78, 0.5, -8)
+			loopBtn.BackgroundColor3 = isLocked and Color3.fromRGB(235, 235, 235) or Color3.fromRGB(32, 32, 32)
+			loopBtn.BorderSizePixel = 1
+			loopBtn.BorderColor3 = isLocked and Color3.fromRGB(255, 90, 90) or Color3.fromRGB(120, 120, 120)
+			loopBtn.Font = Enum.Font.GothamBold
+			loopBtn.TextSize = 8
+			loopBtn.TextColor3 = isLocked and Color3.fromRGB(15, 15, 15) or Color3.fromRGB(235, 235, 235)
+			loopBtn.Text = isLocked and "STOP LOOP" or "<LOOP TP TO>"
+			loopBtn.Parent = rowFrame
+
+			track(loopBtn.MouseButton1Click:Connect(function()
+				toggleLoopTpToMatch(matchEntry)
+			end))
+		end
+	end
 
 	local kwInput = Instance.new("TextBox")
 	kwInput.Size = UDim2.new(1, -66, 0, 20)
-	kwInput.Position = UDim2.fromOffset(8, 174)
+	kwInput.Position = UDim2.fromOffset(8, 246)
 	kwInput.BackgroundColor3 = Color3.fromRGB(22, 22, 22)
 	kwInput.BorderSizePixel = 1
 	kwInput.BorderColor3 = Color3.fromRGB(110, 110, 110)
@@ -1745,7 +1909,7 @@ do
 
 	local addKwBtn = Instance.new("TextButton")
 	addKwBtn.Size = UDim2.fromOffset(52, 20)
-	addKwBtn.Position = UDim2.new(1, -56, 0, 174)
+	addKwBtn.Position = UDim2.new(1, -56, 0, 246)
 	addKwBtn.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
 	addKwBtn.BorderSizePixel = 1
 	addKwBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
@@ -1773,7 +1937,7 @@ do
 		end
 	end))
 
-	local baseY = 200
+	local baseY = 272
 
 	local hopBtn = Instance.new("TextButton")
 	hopBtn.Size = UDim2.new(1, -16, 0, 22)
@@ -2076,29 +2240,16 @@ do
 		autoFarmBtn.BackgroundColor3 = Config.AutoFarmGood and Color3.fromRGB(240, 240, 240) or Color3.fromRGB(28, 28, 28)
 		autoFarmBtn.TextColor3 = Config.AutoFarmGood and Color3.fromRGB(12, 12, 12) or Color3.fromRGB(220, 220, 220)
 
-		local activeKwUpper = {}
 		for kw, tBtn in pairs(keywordButtons) do
 			if tBtn and tBtn.Parent then
 				local active = Config.FarmTargets[kw] == true
-				if active then
-					table.insert(activeKwUpper, string.upper(kw))
-				end
 				tBtn.Text = string.upper(kw) .. ": " .. (active and "ON" or "OFF")
 				tBtn.BackgroundColor3 = active and Color3.fromRGB(220, 220, 220) or Color3.fromRGB(22, 22, 22)
 				tBtn.TextColor3 = active and Color3.fromRGB(14, 14, 14) or Color3.fromRGB(145, 145, 145)
 			end
 		end
 
-		local activeModes = {}
-		if Config.Flying then table.insert(activeModes, "FLY") end
-		if Config.AutoFarmGood then table.insert(activeModes, "FARM") end
-		if Config.LoopTpActiveTargets then table.insert(activeModes, "LOOP TO") end
-		if Config.LoopTpNearest then table.insert(activeModes, "LOOP NEAR") end
-		if Config.StealthMode then table.insert(activeModes, "ANCHOR") end
-
-		local kwText = (#activeKwUpper > 0) and table.concat(activeKwUpper, ", ") or "NONE"
-		local modeText = (#activeModes > 0) and (" | " .. table.concat(activeModes, ", ")) or ""
-		activeSummaryLbl.Text = "ACTIVE ON: " .. kwText .. modeText
+		rebuildActiveMatchList()
 
 		if AlertGui and AlertGui.Parent then
 			local remaining = Config.AlertExpiresAt - os.clock()
@@ -2113,7 +2264,7 @@ do
 
 		hopBtn.Text = Config.Hopping and "HOPPING..." or "SERVER HOP (RANDOM)"
 
-		loopTpToBtn.Text = Config.LoopTpActiveTargets and "LOOP TP TO ACTIVE: ON" or "LOOP TP TO ACTIVE: OFF"
+		loopTpToBtn.Text = Config.LoopTpActiveTargets and "LOOP ALL ACTIVE: ON" or "LOOP ALL ACTIVE: OFF"
 		loopTpToBtn.BackgroundColor3 = Config.LoopTpActiveTargets and Color3.fromRGB(240, 240, 240) or Color3.fromRGB(28, 28, 28)
 		loopTpToBtn.TextColor3 = Config.LoopTpActiveTargets and Color3.fromRGB(12, 12, 12) or Color3.fromRGB(220, 220, 220)
 
@@ -2250,10 +2401,12 @@ track(RunService.Heartbeat:Connect(function(dt)
 	pcall(stepLoopTpNearest)
 
 	local now = os.clock()
-	if Config.AutoFarmGood or Config.LoopTpActiveTargets or (now - lastScanTick) >= 0.5 then
+	if Config.AutoFarmGood or Config.LoopTpSelectedMatch or Config.LoopTpActiveTargets or (now - lastScanTick) >= 0.5 then
 		lastScanTick = now
 		if Config.AutoFarmGood then
 			pcall(stepAutoFarmGood)
+		elseif Config.LoopTpSelectedMatch then
+			pcall(stepLoopTpSelectedMatch, false)
 		elseif Config.LoopTpActiveTargets then
 			pcall(stepLoopTpActiveTargets, false)
 		else
