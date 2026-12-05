@@ -3,6 +3,7 @@ local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
+local SoundService = game:GetService("SoundService")
 local CoreGui = game:GetService("CoreGui")
 
 local LocalPlayer = Players.LocalPlayer
@@ -10,6 +11,7 @@ local Camera = workspace.CurrentCamera
 
 local GUI_NAME = "QuickTpFlyMenu"
 local ALERT_GUI_NAME = "QuickTpFlyAlertGui"
+local GALAXY_GUI_NAME = "QuickTpFlyGalaxyAlertGui"
 local HIGHLIGHT_NAME = "QuickTpFlyWallHighlight"
 local MARKER_FOLDER_NAME = "QuickTpFlyLastSeenMarkers"
 local CONFIG_FILE = "QuickTpFlyConfig.json"
@@ -18,6 +20,11 @@ local HOME_SPOT = Vector3.new(10.0, 4.0, 23.6)
 local COSMOS_ISAND_SPOT = Vector3.new(-25.6, 7708.1, 17.9)
 local NEAREST_TP_OFFSET = Vector3.new(0, 0, 3)
 local FARM_TARGET_OFFSET = Vector3.new(0, 2, 3)
+local DING_SOUND_IDS = {
+	"rbxassetid://9118823101",
+	"rbxassetid://4590662766",
+	"rbxassetid://6895079853",
+}
 
 local DEFAULT_KEYWORDS = {
 	"kitsune",
@@ -77,7 +84,7 @@ local function destroyExistingGuis()
 		table.insert(containers, pg)
 	end
 	for _, c in ipairs(containers) do
-		for _, name in ipairs({ GUI_NAME, ALERT_GUI_NAME }) do
+		for _, name in ipairs({ GUI_NAME, ALERT_GUI_NAME, GALAXY_GUI_NAME }) do
 			local old = c:FindFirstChild(name)
 			if old then
 				old:Destroy()
@@ -116,6 +123,9 @@ local Config = {
 	FarmTargets = buildDefaultTargets(),
 	BannedServers = {},
 	LatestActiveMatches = {},
+	GalaxyDetected = false,
+	GalaxyAlertText = "",
+	DingSpamActive = false,
 	AlertDuration = 5,
 	MinAlertDuration = 1,
 	MaxAlertDuration = 30,
@@ -165,6 +175,93 @@ markerFolder.Parent = workspace
 local function track(conn)
 	table.insert(Config.Connections, conn)
 	return conn
+end
+
+local function guiParent()
+	local ok, hui = pcall(function() return gethui and gethui() end)
+	return (ok and hui) or CoreGui
+end
+
+local GalaxyAlertGui = Instance.new("ScreenGui")
+GalaxyAlertGui.Name = GALAXY_GUI_NAME
+GalaxyAlertGui.ResetOnSpawn = false
+GalaxyAlertGui.DisplayOrder = 999999
+GalaxyAlertGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+GalaxyAlertGui.Parent = guiParent()
+
+local galaxyBannerFrame = Instance.new("Frame")
+galaxyBannerFrame.Size = UDim2.new(0.76, 0, 0, 74)
+galaxyBannerFrame.Position = UDim2.new(0.12, 0, 0, 14)
+galaxyBannerFrame.BackgroundColor3 = Color3.fromRGB(220, 0, 0)
+galaxyBannerFrame.BorderSizePixel = 4
+galaxyBannerFrame.BorderColor3 = Color3.fromRGB(255, 255, 255)
+galaxyBannerFrame.Visible = false
+galaxyBannerFrame.Parent = GalaxyAlertGui
+
+local galaxyBannerCorner = Instance.new("UICorner")
+galaxyBannerCorner.CornerRadius = UDim.new(0, 10)
+galaxyBannerCorner.Parent = galaxyBannerFrame
+
+local galaxyBannerLabel = Instance.new("TextLabel")
+galaxyBannerLabel.Size = UDim2.new(1, -24, 1, -12)
+galaxyBannerLabel.Position = UDim2.fromOffset(12, 6)
+galaxyBannerLabel.BackgroundTransparency = 1
+galaxyBannerLabel.Font = Enum.Font.GothamBlack
+galaxyBannerLabel.TextSize = 30
+galaxyBannerLabel.TextScaled = true
+galaxyBannerLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+galaxyBannerLabel.TextStrokeTransparency = 0
+galaxyBannerLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+galaxyBannerLabel.Text = "GALAXY DETECTED IN SERVER"
+galaxyBannerLabel.Parent = galaxyBannerFrame
+
+local function playMaxVolumeDing()
+	if Config.Unloaded then
+		return
+	end
+	for _, soundId in ipairs(DING_SOUND_IDS) do
+		local snd = Instance.new("Sound")
+		snd.Name = "QuickTpFlyGalaxyDing"
+		snd.SoundId = soundId
+		snd.Volume = 10
+		snd.PlaybackSpeed = 1.15
+		snd.RollOffMode = Enum.RollOffMode.Linear
+		snd.Parent = SoundService
+		pcall(function()
+			snd:Play()
+		end)
+		task.delay(2.5, function()
+			pcall(function()
+				snd:Stop()
+				snd:Destroy()
+			end)
+		end)
+	end
+end
+
+local function startGalaxyDingLoop()
+	if Config.DingSpamActive or Config.Unloaded then
+		return
+	end
+	Config.DingSpamActive = true
+	task.spawn(function()
+		while not Config.Unloaded and Config.DingSpamActive and Config.GalaxyDetected do
+			playMaxVolumeDing()
+			task.wait(0.14)
+		end
+		Config.DingSpamActive = false
+	end)
+end
+
+local function setGalaxyAlertState(detected, detailText)
+	local wasDetected = Config.GalaxyDetected
+	Config.GalaxyDetected = detected == true
+	Config.GalaxyAlertText = (detected and detailText and detailText ~= "") and detailText or "GALAXY DETECTED IN SERVER"
+	if Config.GalaxyDetected and not wasDetected then
+		startGalaxyDingLoop()
+	elseif not Config.GalaxyDetected then
+		Config.DingSpamActive = false
+	end
 end
 
 local function getOrderedKeywords()
@@ -944,6 +1041,7 @@ local function clearScreenLastSeen()
 	Config.LastAlertText = nil
 	Config.AlertExpiresAt = 0
 	Config.ClearedSignature = Config.LastSeenSignature
+	setGalaxyAlertState(false, "")
 	Config.LastStatus = "CLEARED LAST SEEN"
 	refreshUi()
 end
@@ -1054,10 +1152,7 @@ local function syncHighlights(matchedSet)
 					h.OutlineColor = Color3.fromRGB(255, 80, 80)
 					h.FillTransparency = 0.45
 					h.OutlineTransparency = 0
-					h.Parent = (function()
-						local okGui, hui = pcall(function() return gethui and gethui() end)
-						return (okGui and hui) or CoreGui
-					end)()
+					h.Parent = guiParent()
 					return h
 				end)
 				if ok and hl then
@@ -1090,6 +1185,8 @@ local function scanTargetsAndAlert()
 	local activeMatches = {}
 	local kwEntries = {}
 	local signatureParts = {}
+	local galaxyFound = false
+	local galaxyDetail = nil
 
 	local function checkCandidate(obj)
 		if not obj or not obj.Parent or isOwnCharacterDescendant(obj) then
@@ -1113,6 +1210,13 @@ local function scanTargetsAndAlert()
 		local displayText = formatItemDisplayLabel(rawName, itemVal)
 		local dist = (cf.Position - origin).Magnitude
 		local matchKey = getMatchKey(obj, rawName)
+
+		if kw == "galaxy" or string.find(string.lower(tostring(rawName)), "galaxy", 1, true) then
+			galaxyFound = true
+			if not galaxyDetail then
+				galaxyDetail = "GALAXY FOUND: " .. string.upper(displayText)
+			end
+		end
 
 		table.insert(activeMatches, {
 			key = matchKey,
@@ -1166,6 +1270,7 @@ local function scanTargetsAndAlert()
 	Config.LatestActiveMatches = activeMatches
 
 	syncHighlights(matchedSet)
+	setGalaxyAlertState(galaxyFound, galaxyDetail)
 
 	local parts = {}
 	local sortedKws = {}
@@ -1694,11 +1799,6 @@ local function stepTpFly(dt)
 	zeroMotion(root)
 end
 
-local function guiParent()
-	local ok, hui = pcall(function() return gethui and gethui() end)
-	return (ok and hui) or CoreGui
-end
-
 local ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Name = GUI_NAME
 ScreenGui.ResetOnSpawn = false
@@ -1763,6 +1863,8 @@ local function cleanupAll()
 	saveConfig(true)
 	saveBannedServers()
 	Config.Unloaded = true
+	Config.GalaxyDetected = false
+	Config.DingSpamActive = false
 	Config.Flying = false
 	Config.LoopTpNearest = false
 	Config.LoopTpActiveTargets = false
@@ -1783,7 +1885,7 @@ local function cleanupAll()
 	if _G.QuickTpFlyCleanup == cleanupAll then
 		_G.QuickTpFlyCleanup = nil
 	end
-	for _, g in ipairs({ ScreenGui, AlertGui }) do
+	for _, g in ipairs({ ScreenGui, AlertGui, GalaxyAlertGui }) do
 		if g then
 			pcall(function()
 				g:Destroy()
@@ -2085,7 +2187,8 @@ do
 	loopTpToBtn.Position = UDim2.fromOffset(8, baseY + 26)
 	loopTpToBtn.BorderSizePixel = 1
 	loopTpToBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
-	loopTpToBtn.Font = Enum.Font.GothamBold
+	loopBtnFont = Enum.Font.GothamBold
+	loopTpToBtn.Font = loopBtnFont
 	loopTpToBtn.TextSize = 10
 	loopTpToBtn.Parent = frame
 	track(loopTpToBtn.MouseButton1Click:Connect(function()
@@ -2390,6 +2493,19 @@ do
 		end
 
 		rebuildActiveMatchList()
+
+		if GalaxyAlertGui and GalaxyAlertGui.Parent then
+			if Config.GalaxyDetected then
+				local flashPhase = math.floor(os.clock() * 14) % 2 == 0
+				galaxyBannerFrame.Visible = true
+				galaxyBannerFrame.BackgroundColor3 = flashPhase and Color3.fromRGB(245, 10, 10) or Color3.fromRGB(110, 0, 0)
+				galaxyBannerFrame.BorderColor3 = flashPhase and Color3.fromRGB(255, 255, 0) or Color3.fromRGB(255, 255, 255)
+				galaxyBannerLabel.TextColor3 = flashPhase and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(255, 90, 90)
+				galaxyBannerLabel.Text = Config.GalaxyAlertText
+			else
+				galaxyBannerFrame.Visible = false
+			end
+		end
 
 		if AlertGui and AlertGui.Parent then
 			local remaining = Config.AlertExpiresAt - os.clock()
