@@ -954,24 +954,52 @@ local function tpToSpot(spotPos, labelName, silentStatus)
 	end
 end
 
+local function waitForReadyRoot(char)
+	if not char or not char.Parent then
+		return nil
+	end
+	local root = char:FindFirstChild("HumanoidRootPart") or char:WaitForChild("HumanoidRootPart", 10)
+	if not root or not root:IsA("BasePart") then
+		return getRootPart(char)
+	end
+	local deadline = os.clock() + 5
+	while not Config.Unloaded and char.Parent and not root:IsDescendantOf(workspace) and os.clock() < deadline do
+		task.wait(0.05)
+	end
+	return root
+end
+
+local function isAutomationActive()
+	return Config.AutoFarmGood or Config.LoopTpSelectedMatch or Config.LoopTpActiveTargets or Config.LoopTpNearest
+end
+
 local function spawnAtCosmosIsland(reasonLabel)
-	if Config.Unloaded then
+	if Config.Unloaded or isAutomationActive() then
 		return
 	end
-	if Config.AutoFarmGood or Config.LoopTpSelectedMatch or Config.LoopTpActiveTargets or Config.LoopTpNearest then
+	local char = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+	local root = waitForReadyRoot(char)
+	if not root or Config.Unloaded or isAutomationActive() then
 		return
 	end
-	local hum = getHumanoid()
-	if hum then
-		pcall(function()
-			hum:GetPropertyChangedSignal("Health"):Wait()
-		end)
-	end
-	task.wait(0.25)
-	if Config.Unloaded then
+
+	task.wait(0.1)
+	if Config.Unloaded or isAutomationActive() then
 		return
 	end
+
 	tpToSpot(COSMOS_ISAND_SPOT, reasonLabel or "COSMOS ISAND")
+
+	for _ = 1, 6 do
+		task.wait(0.25)
+		if Config.Unloaded or isAutomationActive() or not char.Parent then
+			break
+		end
+		local currentRoot = getRootPart(char)
+		if currentRoot and (currentRoot.Position - COSMOS_ISAND_SPOT).Magnitude > 12 then
+			tpToSpot(COSMOS_ISAND_SPOT, reasonLabel or "COSMOS ISAND", true)
+		end
+	end
 end
 
 local function matchEnabledKeyword(text)
@@ -1500,13 +1528,21 @@ local function setLoopTpActiveTargets(enabled)
 	refreshUi()
 end
 
-local function changeAlertDuration(delta)
-	Config.AlertDuration = math.clamp(Config.AlertDuration + delta, Config.MinAlertDuration, Config.MaxAlertDuration)
+local function setAlertDurationValue(newVal)
+	if type(newVal) ~= "number" or newVal ~= newVal then
+		return false
+	end
+	Config.AlertDuration = math.clamp(math.floor(newVal + 0.5), Config.MinAlertDuration, Config.MaxAlertDuration)
 	if Config.LastAlertText and Config.AlertExpiresAt > os.clock() then
 		Config.AlertExpiresAt = os.clock() + Config.AlertDuration
 	end
 	saveConfig(true)
 	refreshUi()
+	return true
+end
+
+local function changeAlertDuration(delta)
+	setAlertDurationValue(Config.AlertDuration + delta)
 end
 
 local function getMinValueStep(val)
@@ -1519,14 +1555,22 @@ local function getMinValueStep(val)
 	return 100
 end
 
+local function setMinAlertValue(newVal)
+	if type(newVal) ~= "number" or newVal ~= newVal then
+		return false
+	end
+	Config.MinAlertValue = math.clamp(math.floor(newVal + 0.5), Config.MinAlertValueFloor, Config.MinAlertValueCap)
+	saveConfig(true)
+	refreshUi()
+	return true
+end
+
 local function changeMinAlertValue(direction)
 	local step = getMinValueStep(Config.MinAlertValue)
 	if direction < 0 and Config.MinAlertValue == step then
 		step = getMinValueStep(math.max(0, Config.MinAlertValue - 1))
 	end
-	Config.MinAlertValue = math.clamp(Config.MinAlertValue + (direction * step), Config.MinAlertValueFloor, Config.MinAlertValueCap)
-	saveConfig(true)
-	refreshUi()
+	setMinAlertValue(Config.MinAlertValue + (direction * step))
 end
 
 local function fetchServersJson(placeId, cursor)
@@ -1762,10 +1806,18 @@ local function setStealthMode(enabled)
 	refreshUi()
 end
 
-local function changeSpeed(delta)
-	Config.Speed = math.clamp(Config.Speed + delta, Config.MinSpeed, Config.MaxSpeed)
+local function setSpeedValue(newVal)
+	if type(newVal) ~= "number" or newVal ~= newVal then
+		return false
+	end
+	Config.Speed = math.clamp(math.floor(newVal + 0.5), Config.MinSpeed, Config.MaxSpeed)
 	saveConfig(true)
 	refreshUi()
+	return true
+end
+
+local function changeSpeed(delta)
+	setSpeedValue(Config.Speed + delta)
 end
 
 local function getMoveVector()
@@ -2362,14 +2414,35 @@ do
 	end))
 
 	local speedLbl = Instance.new("TextLabel")
-	speedLbl.Size = UDim2.new(1, -16, 0, 20)
-	speedLbl.Position = UDim2.fromOffset(8, baseY + 182)
+	speedLbl.Size = UDim2.new(1, -134, 0, 20)
+	speedLbl.Position = UDim2.fromOffset(8, baseY + 181)
 	speedLbl.BackgroundTransparency = 1
 	speedLbl.Font = Enum.Font.GothamBold
-	speedLbl.TextSize = 11
+	speedLbl.TextSize = 10
 	speedLbl.TextXAlignment = Enum.TextXAlignment.Left
 	speedLbl.TextColor3 = Color3.fromRGB(220, 220, 220)
+	speedLbl.Text = "SPEED:"
 	speedLbl.Parent = frame
+
+	local speedInput = Instance.new("TextBox")
+	speedInput.Size = UDim2.fromOffset(54, 20)
+	speedInput.Position = UDim2.new(1, -130, 0, baseY + 181)
+	speedInput.BackgroundColor3 = Color3.fromRGB(22, 22, 22)
+	speedInput.BorderSizePixel = 1
+	speedInput.BorderColor3 = Color3.fromRGB(120, 120, 120)
+	speedInput.Font = Enum.Font.RobotoMono
+	speedInput.TextSize = 10
+	speedInput.TextColor3 = Color3.fromRGB(255, 255, 255)
+	speedInput.ClearTextOnFocus = false
+	speedInput.Parent = frame
+	track(speedInput.FocusLost:Connect(function()
+		local parsed = tonumber(string.match(speedInput.Text or "", "^%s*([+-]?%d+%.?%d*)%s*$") or "")
+		if parsed then
+			setSpeedValue(parsed)
+		else
+			refreshUi()
+		end
+	end))
 
 	local minusBtn = Instance.new("TextButton")
 	minusBtn.Size = UDim2.fromOffset(32, 20)
@@ -2402,7 +2475,7 @@ do
 	end))
 
 	local minValFilterBtn = Instance.new("TextButton")
-	minValFilterBtn.Size = UDim2.new(1, -90, 0, 20)
+	minValFilterBtn.Size = UDim2.new(1, -148, 0, 20)
 	minValFilterBtn.Position = UDim2.fromOffset(8, baseY + 203)
 	minValFilterBtn.BorderSizePixel = 1
 	minValFilterBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
@@ -2414,6 +2487,28 @@ do
 		Config.LastStatus = "MIN VAL FILTER: " .. (Config.MinValueFilterEnabled and "ON" or "OFF")
 		saveConfig(true)
 		refreshUi()
+	end))
+
+	local minValInput = Instance.new("TextBox")
+	minValInput.Size = UDim2.fromOffset(64, 20)
+	minValInput.Position = UDim2.new(1, -140, 0, baseY + 203)
+	minValInput.BackgroundColor3 = Color3.fromRGB(22, 22, 22)
+	minValInput.BorderSizePixel = 1
+	minValInput.BorderColor3 = Color3.fromRGB(120, 120, 120)
+	minValInput.Font = Enum.Font.RobotoMono
+	minValInput.TextSize = 9
+	minValInput.TextColor3 = Color3.fromRGB(255, 255, 255)
+	minValInput.PlaceholderText = "10K/1M"
+	minValInput.PlaceholderColor3 = Color3.fromRGB(120, 120, 120)
+	minValInput.ClearTextOnFocus = false
+	minValInput.Parent = frame
+	track(minValInput.FocusLost:Connect(function()
+		local parsed = parseNumericValue(minValInput.Text or "")
+		if parsed then
+			setMinAlertValue(parsed)
+		else
+			refreshUi()
+		end
 	end))
 
 	local minValMinusBtn = Instance.new("TextButton")
@@ -2447,14 +2542,35 @@ do
 	end))
 
 	local alertCfgLbl = Instance.new("TextLabel")
-	alertCfgLbl.Size = UDim2.new(1, -16, 0, 20)
-	alertCfgLbl.Position = UDim2.fromOffset(8, baseY + 226)
+	alertCfgLbl.Size = UDim2.new(1, -134, 0, 20)
+	alertCfgLbl.Position = UDim2.fromOffset(8, baseY + 225)
 	alertCfgLbl.BackgroundTransparency = 1
 	alertCfgLbl.Font = Enum.Font.GothamBold
-	alertCfgLbl.TextSize = 10
+	alertCfgLbl.TextSize = 9
 	alertCfgLbl.TextXAlignment = Enum.TextXAlignment.Left
 	alertCfgLbl.TextColor3 = Color3.fromRGB(220, 220, 220)
+	alertCfgLbl.Text = "ALERT TIME (S):"
 	alertCfgLbl.Parent = frame
+
+	local alertTimeInput = Instance.new("TextBox")
+	alertTimeInput.Size = UDim2.fromOffset(54, 20)
+	alertTimeInput.Position = UDim2.new(1, -130, 0, baseY + 225)
+	alertTimeInput.BackgroundColor3 = Color3.fromRGB(22, 22, 22)
+	alertTimeInput.BorderSizePixel = 1
+	alertTimeInput.BorderColor3 = Color3.fromRGB(120, 120, 120)
+	alertTimeInput.Font = Enum.Font.RobotoMono
+	alertTimeInput.TextSize = 10
+	alertTimeInput.TextColor3 = Color3.fromRGB(255, 255, 255)
+	alertTimeInput.ClearTextOnFocus = false
+	alertTimeInput.Parent = frame
+	track(alertTimeInput.FocusLost:Connect(function()
+		local parsed = tonumber(string.match(alertTimeInput.Text or "", "^%s*([+-]?%d+%.?%d*)%s*$") or "")
+		if parsed then
+			setAlertDurationValue(parsed)
+		else
+			refreshUi()
+		end
+	end))
 
 	local alertMinusBtn = Instance.new("TextButton")
 	alertMinusBtn.Size = UDim2.fromOffset(32, 20)
@@ -2669,12 +2785,22 @@ do
 		layoutBtn.BackgroundColor3 = Config.UseWasdLayout and Color3.fromRGB(45, 45, 45) or Color3.fromRGB(24, 24, 24)
 		layoutBtn.TextColor3 = Config.UseWasdLayout and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(170, 170, 170)
 
-		speedLbl.Text = string.format("SPEED: %d", Config.Speed)
+		if not speedInput:IsFocused() then
+			speedInput.Text = tostring(Config.Speed)
+		end
+
 		local minValFormatted = formatCompactValue(Config.MinAlertValue) or tostring(Config.MinAlertValue)
-		minValFilterBtn.Text = string.format("MIN VAL (%s): %s", minValFormatted, Config.MinValueFilterEnabled and "ON" or "OFF")
+		minValFilterBtn.Text = string.format("MIN VAL: %s", Config.MinValueFilterEnabled and "ON" or "OFF")
 		minValFilterBtn.BackgroundColor3 = Config.MinValueFilterEnabled and Color3.fromRGB(220, 220, 220) or Color3.fromRGB(28, 28, 28)
 		minValFilterBtn.TextColor3 = Config.MinValueFilterEnabled and Color3.fromRGB(14, 14, 14) or Color3.fromRGB(220, 220, 220)
-		alertCfgLbl.Text = string.format("ALERT TIME: %ds", Config.AlertDuration)
+		if not minValInput:IsFocused() then
+			minValInput.Text = minValFormatted
+		end
+
+		if not alertTimeInput:IsFocused() then
+			alertTimeInput.Text = tostring(Config.AlertDuration)
+		end
+
 		coordsLbl.Text = "XYZ: " .. formatCoords(getCurrentCoords())
 		statusLbl.Text = Config.LastStatus or (Config.Flying and "MODE: TP FLY ACTIVE" or "MODE: READY")
 		updFlyBind()
@@ -2752,7 +2878,7 @@ track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 	end
 end))
 
-track(LocalPlayer.CharacterAdded:Connect(function()
+track(LocalPlayer.CharacterAdded:Connect(function(char)
 	Config.HoverPos = nil
 	Config.RootAnchorPos = nil
 	Config.SavedWalkSpeed = nil
@@ -2764,10 +2890,10 @@ track(LocalPlayer.CharacterAdded:Connect(function()
 	destroyCamPart()
 	task.spawn(function()
 		spawnAtCosmosIsland("SPAWN COSMOS ISAND")
-		if not Config.Unloaded and Config.Flying then
-			local root = getRootPart()
+		if not Config.Unloaded and Config.Flying and not isAutomationActive() then
+			local root = getRootPart(char)
 			local hum = getHumanoid()
-			local pos = root and root.Position or COSMOS_ISAND_SPOT
+			local pos = (root and root.Position) or COSMOS_ISAND_SPOT
 			Config.HoverPos = pos
 			Config.RootAnchorPos = pos
 			suppressNormalMovement(hum, root, true)
@@ -2776,11 +2902,9 @@ track(LocalPlayer.CharacterAdded:Connect(function()
 	end)
 end))
 
-if LocalPlayer.Character then
-	task.spawn(function()
-		spawnAtCosmosIsland("SPAWN COSMOS ISAND")
-	end)
-end
+task.spawn(function()
+	spawnAtCosmosIsland("SPAWN COSMOS ISAND")
+end)
 
 track(RunService.Stepped:Connect(function(_, dt)
 	if not Config.Unloaded then
