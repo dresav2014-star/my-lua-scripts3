@@ -292,9 +292,6 @@ local function isServerBanned(jobId)
 	if type(jobId) ~= "string" or jobId == "" then
 		return false
 	end
-	if jobId == tostring(game.JobId) then
-		return true
-	end
 	return Config.BannedServers[jobId] == true
 end
 
@@ -1383,31 +1380,40 @@ local function serverHopRandom()
 		return
 	end
 	Config.Hopping = true
-	if type(game.JobId) == "string" and game.JobId ~= "" then
-		banServerId(game.JobId, true)
+	local currentJobId = tostring(game.JobId or "")
+	if currentJobId ~= "" then
+		banServerId(currentJobId, true)
 	end
-	Config.LastStatus = "HOPPING (SKIPPING BANNED)..."
+	Config.LastStatus = "HOPPING (BANNING JOB ID)..."
 	saveConfig(true)
 	refreshUi()
 
 	task.spawn(function()
 		local placeId = game.PlaceId
-		local candidates = {}
+		local unbannedCandidates = {}
+		local fallbackCandidates = {}
 		local cursor = ""
 
-		for _ = 1, 5 do
+		for _ = 1, 12 do
 			local page = fetchServersJson(placeId, cursor)
 			if type(page) ~= "table" or type(page.data) ~= "table" then
 				break
 			end
 			for _, srv in ipairs(page.data) do
-				if type(srv) == "table" and type(srv.id) == "string" and srv.id ~= "" and not isServerBanned(srv.id) then
+				if type(srv) == "table" and type(srv.id) == "string" and srv.id ~= "" then
 					local playing = tonumber(srv.playing) or 0
 					local maxPlayers = tonumber(srv.maxPlayers) or 0
 					if maxPlayers <= 0 or playing < maxPlayers then
-						table.insert(candidates, srv.id)
+						if not isServerBanned(srv.id) then
+							table.insert(unbannedCandidates, srv.id)
+						elseif srv.id ~= currentJobId then
+							table.insert(fallbackCandidates, srv.id)
+						end
 					end
 				end
+			end
+			if #unbannedCandidates > 0 and math.random() < 0.5 then
+				break
 			end
 			if type(page.nextPageCursor) == "string" and page.nextPageCursor ~= "" then
 				cursor = page.nextPageCursor
@@ -1416,10 +1422,17 @@ local function serverHopRandom()
 			end
 		end
 
-		if #candidates > 0 then
-			local chosenId = candidates[math.random(1, #candidates)]
+		local chosenId = nil
+		if #unbannedCandidates > 0 then
+			chosenId = unbannedCandidates[math.random(1, #unbannedCandidates)]
 			banServerId(chosenId, true)
-			Config.LastStatus = "JOINING UNVISITED SERVER..."
+			Config.LastStatus = "JOINING NEW JOB ID..."
+		elseif #fallbackCandidates > 0 then
+			chosenId = fallbackCandidates[math.random(1, #fallbackCandidates)]
+			Config.LastStatus = "ALL BANNED: PICKING SERVER..."
+		end
+
+		if chosenId then
 			refreshUi()
 			local okTp = pcall(function()
 				TeleportService:TeleportToPlaceInstance(placeId, chosenId, LocalPlayer)
@@ -1429,12 +1442,15 @@ local function serverHopRandom()
 			end
 		end
 
-		Config.LastStatus = "ALL FETCHED SERVERS BANNED"
+		Config.LastStatus = "FALLBACK TELEPORT..."
 		refreshUi()
-		task.delay(2.5, function()
+		pcall(function()
+			TeleportService:Teleport(placeId, LocalPlayer)
+		end)
+		task.delay(4, function()
 			if not Config.Unloaded then
 				Config.Hopping = false
-				Config.LastStatus = "CLEAR BANNED TO REJOIN"
+				Config.LastStatus = "HOP FAILED / TRY AGAIN"
 				refreshUi()
 			end
 		end)
