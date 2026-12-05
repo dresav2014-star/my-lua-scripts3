@@ -13,6 +13,7 @@ local ALERT_GUI_NAME = "QuickTpFlyAlertGui"
 local HIGHLIGHT_NAME = "QuickTpFlyWallHighlight"
 local MARKER_FOLDER_NAME = "QuickTpFlyLastSeenMarkers"
 local CONFIG_FILE = "QuickTpFlyConfig.json"
+local BANNED_SERVERS_FILE = "QuickTpFlyBannedServers.json"
 local HOME_SPOT = Vector3.new(10.0, 4.0, 23.6)
 local COSMOS_ISAND_SPOT = Vector3.new(-25.6, 7708.1, 17.9)
 local NEAREST_TP_OFFSET = Vector3.new(0, 0, 3)
@@ -108,11 +109,12 @@ local Config = {
 	LoopTpActiveTargets = false,
 	LoopTpSelectedMatch = false,
 	SelectedLoopMatchKey = nil,
-	LoopTpTargetInterval = 0.75,
+	LoopTpTargetInterval = 0.08,
 	LastLoopTargetStep = 0,
 	LoopTargetCursor = 1,
 	AutoFarmGood = false,
 	FarmTargets = buildDefaultTargets(),
+	BannedServers = {},
 	LatestActiveMatches = {},
 	AlertDuration = 5,
 	MinAlertDuration = 1,
@@ -237,6 +239,103 @@ local function refreshUi()
 	end
 end
 
+local function saveBannedServers()
+	if not hasFileIo() then
+		return false
+	end
+	local ids = {}
+	for jobId, banned in pairs(Config.BannedServers) do
+		if banned == true and type(jobId) == "string" and jobId ~= "" then
+			table.insert(ids, jobId)
+		end
+	end
+	table.sort(ids)
+	local okEncode, encoded = pcall(function()
+		return HttpService:JSONEncode(ids)
+	end)
+	if not okEncode or type(encoded) ~= "string" then
+		return false
+	end
+	return pcall(writefile, BANNED_SERVERS_FILE, encoded) == true
+end
+
+local function loadBannedServers()
+	Config.BannedServers = {}
+	if not hasFileIo() then
+		return false
+	end
+	local okExists, exists = pcall(isfile, BANNED_SERVERS_FILE)
+	if not okExists or not exists then
+		return false
+	end
+	local okRead, raw = pcall(readfile, BANNED_SERVERS_FILE)
+	if not okRead or type(raw) ~= "string" or raw == "" then
+		return false
+	end
+	local okDecode, decoded = pcall(function()
+		return HttpService:JSONDecode(raw)
+	end)
+	if not okDecode or type(decoded) ~= "table" then
+		return false
+	end
+	for k, v in pairs(decoded) do
+		if type(k) == "number" and type(v) == "string" and v ~= "" then
+			Config.BannedServers[v] = true
+		elseif type(k) == "string" and k ~= "" and v == true then
+			Config.BannedServers[k] = true
+		end
+	end
+	return true
+end
+
+local function isServerBanned(jobId)
+	if type(jobId) ~= "string" or jobId == "" then
+		return false
+	end
+	if jobId == tostring(game.JobId) then
+		return true
+	end
+	return Config.BannedServers[jobId] == true
+end
+
+local function banServerId(jobId, persist)
+	if type(jobId) ~= "string" or jobId == "" then
+		return false
+	end
+	Config.BannedServers[jobId] = true
+	if persist ~= false then
+		saveBannedServers()
+	end
+	return true
+end
+
+local function countBannedServers()
+	local n = 0
+	for _, banned in pairs(Config.BannedServers) do
+		if banned == true then
+			n += 1
+		end
+	end
+	return n
+end
+
+local function clearBannedServers()
+	Config.BannedServers = {}
+	if hasFileIo() then
+		pcall(function()
+			if isfile(BANNED_SERVERS_FILE) then
+				if typeof(delfile) == "function" then
+					delfile(BANNED_SERVERS_FILE)
+				else
+					writefile(BANNED_SERVERS_FILE, "[]")
+				end
+			end
+		end)
+	end
+	Config.LastStatus = "CLEARED BANNED SERVERS"
+	refreshUi()
+end
+
 local function saveConfig(silent)
 	if not hasFileIo() then
 		if not silent then
@@ -353,6 +452,10 @@ local function loadConfig()
 end
 
 loadConfig()
+loadBannedServers()
+if type(game.JobId) == "string" and game.JobId ~= "" then
+	banServerId(game.JobId, true)
+end
 
 local function getRootPart(character)
 	local char = character or LocalPlayer.Character
@@ -1280,23 +1383,25 @@ local function serverHopRandom()
 		return
 	end
 	Config.Hopping = true
-	Config.LastStatus = "HOPPING TO RANDOM SERVER..."
+	if type(game.JobId) == "string" and game.JobId ~= "" then
+		banServerId(game.JobId, true)
+	end
+	Config.LastStatus = "HOPPING (SKIPPING BANNED)..."
 	saveConfig(true)
 	refreshUi()
 
 	task.spawn(function()
 		local placeId = game.PlaceId
-		local currentJobId = game.JobId
 		local candidates = {}
 		local cursor = ""
 
-		for _ = 1, 4 do
+		for _ = 1, 5 do
 			local page = fetchServersJson(placeId, cursor)
 			if type(page) ~= "table" or type(page.data) ~= "table" then
 				break
 			end
 			for _, srv in ipairs(page.data) do
-				if type(srv) == "table" and type(srv.id) == "string" and srv.id ~= "" and srv.id ~= currentJobId then
+				if type(srv) == "table" and type(srv.id) == "string" and srv.id ~= "" and not isServerBanned(srv.id) then
 					local playing = tonumber(srv.playing) or 0
 					local maxPlayers = tonumber(srv.maxPlayers) or 0
 					if maxPlayers <= 0 or playing < maxPlayers then
@@ -1313,7 +1418,8 @@ local function serverHopRandom()
 
 		if #candidates > 0 then
 			local chosenId = candidates[math.random(1, #candidates)]
-			Config.LastStatus = "JOINING SERVER..."
+			banServerId(chosenId, true)
+			Config.LastStatus = "JOINING UNVISITED SERVER..."
 			refreshUi()
 			local okTp = pcall(function()
 				TeleportService:TeleportToPlaceInstance(placeId, chosenId, LocalPlayer)
@@ -1323,15 +1429,12 @@ local function serverHopRandom()
 			end
 		end
 
-		Config.LastStatus = "FALLBACK TELEPORT..."
+		Config.LastStatus = "ALL FETCHED SERVERS BANNED"
 		refreshUi()
-		pcall(function()
-			TeleportService:Teleport(placeId, LocalPlayer)
-		end)
-		task.delay(4, function()
+		task.delay(2.5, function()
 			if not Config.Unloaded then
 				Config.Hopping = false
-				Config.LastStatus = "HOP FAILED / TRY AGAIN"
+				Config.LastStatus = "CLEAR BANNED TO REJOIN"
 				refreshUi()
 			end
 		end)
@@ -1642,6 +1745,7 @@ local function cleanupAll()
 		return
 	end
 	saveConfig(true)
+	saveBannedServers()
 	Config.Unloaded = true
 	Config.Flying = false
 	Config.LoopTpNearest = false
@@ -1676,7 +1780,7 @@ _G.QuickTpFlyCleanup = cleanupAll
 
 do
 	local frame = Instance.new("Frame")
-	frame.Size = UDim2.fromOffset(272, 818)
+	frame.Size = UDim2.fromOffset(272, 842)
 	frame.Position = UDim2.fromOffset(40, 70)
 	frame.BackgroundColor3 = Color3.fromRGB(14, 14, 14)
 	frame.BorderSizePixel = 1
@@ -1815,8 +1919,15 @@ do
 	activeMatchScroll.Parent = frame
 
 	local lastRenderedMatchSignature = nil
+	local lastMatchUiRebuild = 0
 
 	local function rebuildActiveMatchList()
+		local now = os.clock()
+		if (now - lastMatchUiRebuild) < 0.2 then
+			return
+		end
+		lastMatchUiRebuild = now
+
 		local matches = Config.LatestActiveMatches or {}
 		local sigParts = { tostring(Config.LoopTpSelectedMatch), tostring(Config.SelectedLoopMatchKey) }
 		for _, m in ipairs(matches) do
@@ -1887,6 +1998,7 @@ do
 			loopBtn.Parent = rowFrame
 
 			track(loopBtn.MouseButton1Click:Connect(function()
+				lastMatchUiRebuild = 0
 				toggleLoopTpToMatch(matchEntry)
 			end))
 		end
@@ -2140,6 +2252,18 @@ do
 	clearLastSeenBtn.Parent = frame
 	track(clearLastSeenBtn.MouseButton1Click:Connect(clearScreenLastSeen))
 
+	local clearBannedBtn = Instance.new("TextButton")
+	clearBannedBtn.Size = UDim2.new(1, -16, 0, 20)
+	clearBannedBtn.Position = UDim2.fromOffset(8, baseY + 248)
+	clearBannedBtn.BackgroundColor3 = Color3.fromRGB(36, 16, 16)
+	clearBannedBtn.BorderSizePixel = 1
+	clearBannedBtn.BorderColor3 = Color3.fromRGB(210, 65, 65)
+	clearBannedBtn.Font = Enum.Font.GothamBold
+	clearBannedBtn.TextSize = 9
+	clearBannedBtn.TextColor3 = Color3.fromRGB(255, 130, 130)
+	clearBannedBtn.Parent = frame
+	track(clearBannedBtn.MouseButton1Click:Connect(clearBannedServers))
+
 	local function makeBindRow(yPos, labelPrefix, slotName, getKeyFn)
 		local btn = Instance.new("TextButton")
 		btn.Size = UDim2.new(1, -16, 0, 20)
@@ -2168,7 +2292,7 @@ do
 		end
 	end
 
-	local bindStartY = baseY + 250
+	local bindStartY = baseY + 272
 	local _, updFlyBind = makeBindRow(bindStartY, "FLY BIND", "Fly", function() return Config.FlyKey end)
 	local _, updAutoFarmBind = makeBindRow(bindStartY + 22, "AUTO FARM BIND", "AutoFarm", function() return Config.AutoFarmKey end)
 	local _, updHopBind = makeBindRow(bindStartY + 44, "SERVER HOP BIND", "Hop", function() return Config.HopKey end)
@@ -2263,6 +2387,7 @@ do
 		end
 
 		hopBtn.Text = Config.Hopping and "HOPPING..." or "SERVER HOP (RANDOM)"
+		clearBannedBtn.Text = string.format("CLEAR BANNED SERVERS (%d)", countBannedServers())
 
 		loopTpToBtn.Text = Config.LoopTpActiveTargets and "LOOP ALL ACTIVE: ON" or "LOOP ALL ACTIVE: OFF"
 		loopTpToBtn.BackgroundColor3 = Config.LoopTpActiveTargets and Color3.fromRGB(240, 240, 240) or Color3.fromRGB(28, 28, 28)
