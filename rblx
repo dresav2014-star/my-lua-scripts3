@@ -40,6 +40,24 @@ local NAME_KEYS = {
 	"Name",
 }
 
+local VALUE_KEYS = {
+	"Value",
+	"ItemValue",
+	"PetValue",
+	"TradeValue",
+	"RarityValue",
+	"Price",
+	"Cost",
+	"Worth",
+	"Power",
+	"Score",
+	"Coins",
+	"Gems",
+	"Cash",
+	"Money",
+	"Gold",
+}
+
 if _G.QuickTpFlyCleanup then
 	pcall(_G.QuickTpFlyCleanup)
 	_G.QuickTpFlyCleanup = nil
@@ -94,6 +112,7 @@ local Config = {
 	MaxAlertDuration = 30,
 	AlertExpiresAt = 0,
 	LastSeenSignature = nil,
+	ClearedSignature = nil,
 	Hopping = false,
 	Speed = 100,
 	MinSpeed = 10,
@@ -397,6 +416,135 @@ local function formatCoords(pos)
 	return string.format("%.1f, %.1f, %.1f", pos.X, pos.Y, pos.Z)
 end
 
+local function formatCompactValue(num)
+	if type(num) ~= "number" or num ~= num or num == math.huge or num == -math.huge then
+		return nil
+	end
+	local absNum = math.abs(num)
+	if absNum >= 1e12 then
+		return string.format("%.2fT", num / 1e12)
+	elseif absNum >= 1e9 then
+		return string.format("%.2fB", num / 1e9)
+	elseif absNum >= 1e6 then
+		return string.format("%.2fM", num / 1e6)
+	elseif absNum >= 1e3 then
+		return string.format("%.1fK", num / 1e3)
+	elseif math.floor(num) == num then
+		return tostring(math.floor(num))
+	else
+		return string.format("%.2f", num)
+	end
+end
+
+local function parseValueToken(raw)
+	if type(raw) == "number" then
+		return formatCompactValue(raw)
+	end
+	if type(raw) ~= "string" then
+		return nil
+	end
+	local cleaned = string.gsub(raw, ",", "")
+	cleaned = string.match(cleaned, "^%s*(.-)%s*$") or ""
+	if cleaned == "" then
+		return nil
+	end
+
+	local numPart, suffix = string.match(cleaned, "^%$?([+-]?%d+%.?%d*)%s*([KkMmBbTt]?)$")
+	if numPart then
+		local base = tonumber(numPart)
+		if base then
+			local mult = 1
+			local s = string.upper(suffix or "")
+			if s == "K" then mult = 1e3
+			elseif s == "M" then mult = 1e6
+			elseif s == "B" then mult = 1e9
+			elseif s == "T" then mult = 1e12
+			end
+			return formatCompactValue(base * mult)
+		end
+	end
+
+	local embeddedNum, embeddedSuffix = string.match(cleaned, "(%d+%.?%d*)%s*([KkMmBbTt])")
+	if embeddedNum and embeddedSuffix then
+		local base = tonumber(embeddedNum)
+		if base then
+			local s = string.upper(embeddedSuffix)
+			local mult = (s == "K" and 1e3) or (s == "M" and 1e6) or (s == "B" and 1e9) or (s == "T" and 1e12) or 1
+			return formatCompactValue(base * mult)
+		end
+	end
+
+	return nil
+end
+
+local function extractItemValue(entry)
+	local valueKeySet = {}
+	for _, vk in ipairs(VALUE_KEYS) do
+		valueKeySet[string.lower(vk)] = true
+	end
+
+	local function inspectValueHolder(name, val)
+		if val == nil then
+			return nil
+		end
+		local lowerName = string.lower(tostring(name or ""))
+		if valueKeySet[lowerName] or string.find(lowerName, "value", 1, true) or string.find(lowerName, "worth", 1, true) or string.find(lowerName, "price", 1, true) then
+			return parseValueToken(val)
+		end
+		return nil
+	end
+
+	for attrName, attrVal in pairs(entry:GetAttributes()) do
+		local found = inspectValueHolder(attrName, attrVal)
+		if found then
+			return found
+		end
+	end
+
+	for _, child in ipairs(entry:GetChildren()) do
+		if child:IsA("NumberValue") or child:IsA("IntValue") or child:IsA("StringValue") then
+			local found = inspectValueHolder(child.Name, child.Value)
+			if found then
+				return found
+			end
+		end
+	end
+
+	for _, desc in ipairs(entry:GetDescendants()) do
+		for attrName, attrVal in pairs(desc:GetAttributes()) do
+			local found = inspectValueHolder(attrName, attrVal)
+			if found then
+				return found
+			end
+		end
+
+		if desc:IsA("NumberValue") or desc:IsA("IntValue") or desc:IsA("StringValue") then
+			local found = inspectValueHolder(desc.Name, desc.Value)
+			if found then
+				return found
+			end
+		elseif desc:IsA("TextLabel") or desc:IsA("TextButton") then
+			local lowerTxt = string.lower(desc.Text)
+			if string.find(lowerTxt, "val", 1, true) or string.find(lowerTxt, "worth", 1, true) or string.find(lowerTxt, "$", 1, true) then
+				local found = parseValueToken(desc.Text)
+				if found then
+					return found
+				end
+			end
+		end
+	end
+
+	return nil
+end
+
+local function formatItemDisplayLabel(rawLabel, itemValue)
+	local base = tostring(rawLabel or "UNKNOWN")
+	if itemValue and itemValue ~= "" then
+		return string.format("%s [VAL: %s]", base, itemValue)
+	end
+	return base
+end
+
 local function applyZoomSettings(active)
 	pcall(function()
 		if active and Config.KeepThirdPersonZoom then
@@ -671,6 +819,15 @@ local function clearAllLastSeenMarkers()
 	end
 end
 
+local function clearScreenLastSeen()
+	clearAllLastSeenMarkers()
+	Config.LastAlertText = nil
+	Config.AlertExpiresAt = 0
+	Config.ClearedSignature = Config.LastSeenSignature
+	Config.LastStatus = "CLEARED LAST SEEN"
+	refreshUi()
+end
+
 local function upsertLastSeenMarker(key, displayName, pos)
 	if Config.Unloaded or not pos then
 		return
@@ -702,7 +859,7 @@ local function upsertLastSeenMarker(key, displayName, pos)
 
 		local bb = Instance.new("BillboardGui")
 		bb.Name = "LastSeenLabelGui"
-		bb.Size = UDim2.fromOffset(260, 66)
+		bb.Size = UDim2.fromOffset(290, 66)
 		bb.StudsOffset = Vector3.new(0, -6.5, 0)
 		bb.AlwaysOnTop = true
 		bb.MaxDistance = 5000
@@ -798,7 +955,7 @@ local function scanTargetsAndAlert()
 	local bestLabel = nil
 	local bestDist = math.huge
 	local matchedSet = {}
-	local kwCounts = {}
+	local kwEntries = {}
 	local signatureParts = {}
 
 	local function checkCandidate(obj)
@@ -817,18 +974,21 @@ local function scanTargetsAndAlert()
 			return
 		end
 		matchedSet[obj] = true
-		kwCounts[kw] = (kwCounts[kw] or 0) + 1
 
-		local cleanLabel = tostring(matchedText or obj.Name)
-		upsertLastSeenMarker(tostring(obj:GetDebugId()), cleanLabel, cf.Position)
-		table.insert(signatureParts, string.format("%s:%s:%.0f:%.0f:%.0f", kw, cleanLabel, cf.Position.X, cf.Position.Y, cf.Position.Z))
+		local itemVal = extractItemValue(obj)
+		local displayText = formatItemDisplayLabel(matchedText or obj.Name, itemVal)
+
+		kwEntries[kw] = kwEntries[kw] or {}
+		table.insert(kwEntries[kw], itemVal and (string.upper(kw) .. " [" .. itemVal .. "]") or string.upper(kw))
+
+		table.insert(signatureParts, string.format("%s:%s:%.0f:%.0f:%.0f", kw, displayText, cf.Position.X, cf.Position.Y, cf.Position.Z))
 
 		local dist = (cf.Position - origin).Magnitude
 		if dist < bestDist then
 			bestDist = dist
 			bestCf = cf
 			bestKw = kw
-			bestLabel = cleanLabel
+			bestLabel = displayText
 		end
 	end
 
@@ -854,27 +1014,44 @@ local function scanTargetsAndAlert()
 
 	local parts = {}
 	local sortedKws = {}
-	for k in pairs(kwCounts) do
+	for k in pairs(kwEntries) do
 		table.insert(sortedKws, k)
 	end
 	table.sort(sortedKws)
 	for _, k in ipairs(sortedKws) do
-		table.insert(parts, string.format("%s x%d", string.upper(k), kwCounts[k]))
+		local listForKw = kwEntries[k]
+		if #listForKw == 1 then
+			table.insert(parts, listForKw[1])
+		else
+			table.insert(parts, string.format("%s x%d", string.upper(k), #listForKw))
+		end
 	end
 
 	if #parts > 0 then
 		table.sort(signatureParts)
 		local sig = table.concat(signatureParts, ";")
 		local summary = "FOUND IN SERVER: " .. table.concat(parts, " | ")
-		Config.LastAlertText = summary
-		if sig ~= Config.LastSeenSignature then
-			Config.LastSeenSignature = sig
-			Config.AlertExpiresAt = os.clock() + Config.AlertDuration
-		elseif Config.AlertExpiresAt <= os.clock() then
-			Config.AlertExpiresAt = os.clock() + Config.AlertDuration
+		if sig ~= Config.ClearedSignature then
+			for obj in pairs(matchedSet) do
+				local kw, matchedText = getEntryLabelAndMatch(obj)
+				local cf = getObjectCFrame(obj)
+				if kw and cf then
+					local itemVal = extractItemValue(obj)
+					local displayText = formatItemDisplayLabel(matchedText or obj.Name, itemVal)
+					upsertLastSeenMarker(tostring(obj:GetDebugId()), displayText, cf.Position)
+				end
+			end
+			Config.LastAlertText = summary
+			if sig ~= Config.LastSeenSignature then
+				Config.LastSeenSignature = sig
+				Config.AlertExpiresAt = os.clock() + Config.AlertDuration
+			elseif Config.AlertExpiresAt <= os.clock() then
+				Config.AlertExpiresAt = os.clock() + Config.AlertDuration
+			end
 		end
 	else
 		Config.LastSeenSignature = nil
+		Config.ClearedSignature = nil
 	end
 
 	return bestCf, bestKw, bestLabel, bestDist
@@ -1348,8 +1525,8 @@ _G.QuickTpFlyCleanup = cleanupAll
 
 do
 	local frame = Instance.new("Frame")
-	frame.Size = UDim2.fromOffset(256, 672)
-	frame.Position = UDim2.fromOffset(40, 80)
+	frame.Size = UDim2.fromOffset(256, 696)
+	frame.Position = UDim2.fromOffset(40, 70)
 	frame.BackgroundColor3 = Color3.fromRGB(14, 14, 14)
 	frame.BorderSizePixel = 1
 	frame.BorderColor3 = Color3.fromRGB(220, 220, 220)
@@ -1532,7 +1709,6 @@ do
 	loopTpBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
 	loopTpBtn.Font = Enum.Font.GothamBold
 	loopTpBtn.TextSize = 10
-	loopBtn = loopTpBtn
 	loopTpBtn.Parent = frame
 	track(loopTpBtn.MouseButton1Click:Connect(function()
 		setLoopTpNearest(not Config.LoopTpNearest)
@@ -1689,6 +1865,19 @@ do
 		changeAlertDuration(1)
 	end))
 
+	local clearLastSeenBtn = Instance.new("TextButton")
+	clearLastSeenBtn.Size = UDim2.new(1, -16, 0, 20)
+	clearLastSeenBtn.Position = UDim2.fromOffset(8, baseY + 200)
+	clearLastSeenBtn.BackgroundColor3 = Color3.fromRGB(36, 16, 16)
+	clearLastSeenBtn.BorderSizePixel = 1
+	clearLastSeenBtn.BorderColor3 = Color3.fromRGB(210, 65, 65)
+	clearLastSeenBtn.Font = Enum.Font.GothamBold
+	clearLastSeenBtn.TextSize = 10
+	clearLastSeenBtn.TextColor3 = Color3.fromRGB(255, 130, 130)
+	clearLastSeenBtn.Text = "CLEAR LAST SEEN"
+	clearLastSeenBtn.Parent = frame
+	track(clearLastSeenBtn.MouseButton1Click:Connect(clearScreenLastSeen))
+
 	local function makeBindRow(yPos, labelPrefix, slotName, getKeyFn)
 		local btn = Instance.new("TextButton")
 		btn.Size = UDim2.new(1, -16, 0, 20)
@@ -1717,7 +1906,7 @@ do
 		end
 	end
 
-	local bindStartY = baseY + 202
+	local bindStartY = baseY + 224
 	local _, updFlyBind = makeBindRow(bindStartY, "FLY BIND", "Fly", function() return Config.FlyKey end)
 	local _, updAutoFarmBind = makeBindRow(bindStartY + 22, "AUTO FARM BIND", "AutoFarm", function() return Config.AutoFarmKey end)
 	local _, updHopBind = makeBindRow(bindStartY + 44, "SERVER HOP BIND", "Hop", function() return Config.HopKey end)
@@ -1820,11 +2009,11 @@ do
 
 		zoomBtn.Text = Config.KeepThirdPersonZoom and "3RD PERSON ZOOM: ON" or "3RD PERSON ZOOM: OFF"
 		zoomBtn.BackgroundColor3 = Config.KeepThirdPersonZoom and Color3.fromRGB(45, 45, 45) or Color3.fromRGB(24, 24, 24)
-		zoomBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		zoomBtn.TextColor3 = Config.KeepThirdPersonZoom and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(170, 170, 170)
 
 		layoutBtn.Text = Config.UseWasdLayout and "KEYS: WASD + SPACE/CTRL" or "KEYS: YGHJ + B/N"
 		layoutBtn.BackgroundColor3 = Config.UseWasdLayout and Color3.fromRGB(45, 45, 45) or Color3.fromRGB(24, 24, 24)
-		layoutBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		layoutBtn.TextColor3 = Config.UseWasdLayout and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(170, 170, 170)
 
 		speedLbl.Text = string.format("SPEED: %d", Config.Speed)
 		alertCfgLbl.Text = string.format("ALERT TIME: %ds", Config.AlertDuration)
