@@ -12,14 +12,20 @@ local Camera = workspace.CurrentCamera
 local GUI_NAME = "QuickTpFlyMenu"
 local ALERT_GUI_NAME = "QuickTpFlyAlertGui"
 local GALAXY_GUI_NAME = "QuickTpFlyGalaxyAlertGui"
+local HOP_PROMPT_GUI_NAME = "QuickTpFlyHopPromptGui"
 local HIGHLIGHT_NAME = "QuickTpFlyWallHighlight"
 local MARKER_FOLDER_NAME = "QuickTpFlyLastSeenMarkers"
 local CONFIG_FILE = "QuickTpFlyConfig.json"
 local BANNED_SERVERS_FILE = "QuickTpFlyBannedServers.json"
+
 local HOME_SPOT = Vector3.new(10.0, 4.0, 23.6)
 local COSMOS_ISAND_SPOT = Vector3.new(-25.6, 7708.1, 17.9)
+local CHECKER_CENTER = Vector3.new(9.6, 7705.4, 8.2)
+local CHECKER_MAX_RADIUS = 140
+local CHECKER_TURNS = 2.0
 local NEAREST_TP_OFFSET = Vector3.new(0, 0, 3)
 local FARM_TARGET_OFFSET = Vector3.new(0, 2, 3)
+
 local DING_SOUND_IDS = {
 	"rbxassetid://9118823101",
 	"rbxassetid://4590662766",
@@ -33,6 +39,7 @@ local DEFAULT_KEYWORDS = {
 	"galaxy",
 	"celestial",
 	"kirin",
+	"dragon",
 }
 
 local NAME_KEYS = {
@@ -84,7 +91,7 @@ local function destroyExistingGuis()
 		table.insert(containers, pg)
 	end
 	for _, c in ipairs(containers) do
-		for _, name in ipairs({ GUI_NAME, ALERT_GUI_NAME, GALAXY_GUI_NAME }) do
+		for _, name in ipairs({ GUI_NAME, ALERT_GUI_NAME, GALAXY_GUI_NAME, HOP_PROMPT_GUI_NAME }) do
 			local old = c:FindFirstChild(name)
 			if old then
 				old:Destroy()
@@ -120,6 +127,11 @@ local Config = {
 	LastLoopTargetStep = 0,
 	LoopTargetCursor = 1,
 	AutoFarmGood = false,
+	ServerCheckerActive = false,
+	CheckerAngle = 0,
+	CheckerTotalAngle = 0,
+	CheckerFoundMatch = false,
+	HopPromptVisible = false,
 	FarmTargets = buildDefaultTargets(),
 	BannedServers = {},
 	LatestActiveMatches = {},
@@ -137,6 +149,8 @@ local Config = {
 	LastSeenSignature = nil,
 	ClearedSignature = nil,
 	Hopping = false,
+	HopAttemptToken = 0,
+	LastTeleportFailReason = nil,
 	Speed = 100,
 	MinSpeed = 10,
 	MaxSpeed = 1000,
@@ -146,6 +160,7 @@ local Config = {
 	LoopTpKey = Enum.KeyCode.Unknown,
 	LoopTpTargetsKey = Enum.KeyCode.Unknown,
 	AutoFarmKey = Enum.KeyCode.Unknown,
+	CheckerKey = Enum.KeyCode.Unknown,
 	HopKey = Enum.KeyCode.Unknown,
 	HomeKey = Enum.KeyCode.Unknown,
 	CosmosKey = Enum.KeyCode.Unknown,
@@ -186,6 +201,7 @@ local function guiParent()
 	return (ok and hui) or CoreGui
 end
 
+-- Top Dragon / Galaxy Banner + 10s Ding
 local GalaxyAlertGui = Instance.new("ScreenGui")
 GalaxyAlertGui.Name = GALAXY_GUI_NAME
 GalaxyAlertGui.ResetOnSpawn = false
@@ -219,6 +235,89 @@ galaxyBannerLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
 galaxyBannerLabel.Text = "GALAXY DETECTED IN SERVER"
 galaxyBannerLabel.Parent = galaxyBannerFrame
 
+-- Darkened Full-Screen Server Hop Prompt
+local HopPromptGui = Instance.new("ScreenGui")
+HopPromptGui.Name = HOP_PROMPT_GUI_NAME
+HopPromptGui.ResetOnSpawn = false
+HopPromptGui.DisplayOrder = 1000000
+HopPromptGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+HopPromptGui.Parent = guiParent()
+
+local hopBackdrop = Instance.new("Frame")
+hopBackdrop.Size = UDim2.fromScale(1, 1)
+hopBackdrop.Position = UDim2.fromScale(0, 0)
+hopBackdrop.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+hopBackdrop.BackgroundTransparency = 0.42
+hopBackdrop.BorderSizePixel = 0
+hopBackdrop.Active = true
+hopBackdrop.Visible = false
+hopBackdrop.Parent = HopPromptGui
+
+local hopCard = Instance.new("Frame")
+hopCard.Size = UDim2.fromOffset(440, 220)
+hopCard.Position = UDim2.new(0.5, -220, 0.5, -110)
+hopCard.BackgroundColor3 = Color3.fromRGB(16, 16, 18)
+hopCard.BorderSizePixel = 3
+hopCard.BorderColor3 = Color3.fromRGB(235, 55, 55)
+hopCard.Parent = hopBackdrop
+
+local hopCardCorner = Instance.new("UICorner")
+hopCardCorner.CornerRadius = UDim.new(0, 12)
+hopCardCorner.Parent = hopCard
+
+local hopTitle = Instance.new("TextLabel")
+hopTitle.Size = UDim2.new(1, -32, 0, 34)
+hopTitle.Position = UDim2.fromOffset(16, 16)
+hopTitle.BackgroundTransparency = 1
+hopTitle.Font = Enum.Font.GothamBlack
+hopTitle.TextSize = 20
+hopTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+hopTitle.Text = "NOTHING FOUND IN SERVER"
+hopTitle.Parent = hopCard
+
+local hopSub = Instance.new("TextLabel")
+hopSub.Size = UDim2.new(1, -36, 0, 56)
+hopSub.Position = UDim2.fromOffset(18, 54)
+hopSub.BackgroundTransparency = 1
+hopSub.Font = Enum.Font.GothamBold
+hopSub.TextSize = 14
+hopSub.TextWrapped = true
+hopSub.TextColor3 = Color3.fromRGB(205, 205, 210)
+hopSub.Text = "Finished circling 9.6, 7705.4, 8.2 with no matching targets.\nDo you want to server hop?"
+hopSub.Parent = hopCard
+
+local hopYesBtn = Instance.new("TextButton")
+hopYesBtn.Size = UDim2.new(0.5, -24, 0, 48)
+hopYesBtn.Position = UDim2.fromOffset(16, 146)
+hopYesBtn.BackgroundColor3 = Color3.fromRGB(220, 35, 35)
+hopYesBtn.BorderSizePixel = 2
+hopYesBtn.BorderColor3 = Color3.fromRGB(255, 120, 120)
+hopYesBtn.Font = Enum.Font.GothamBlack
+hopYesBtn.TextSize = 15
+hopYesBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+hopYesBtn.Text = "YES - SERVER HOP"
+hopYesBtn.Parent = hopCard
+
+local hopYesCorner = Instance.new("UICorner")
+hopYesCorner.CornerRadius = UDim.new(0, 8)
+hopYesCorner.Parent = hopYesBtn
+
+local hopNoBtn = Instance.new("TextButton")
+hopNoBtn.Size = UDim2.new(0.5, -24, 0, 48)
+hopNoBtn.Position = UDim2.new(0.5, 8, 0, 146)
+hopNoBtn.BackgroundColor3 = Color3.fromRGB(32, 32, 36)
+hopNoBtn.BorderSizePixel = 2
+hopNoBtn.BorderColor3 = Color3.fromRGB(130, 130, 140)
+hopNoBtn.Font = Enum.Font.GothamBlack
+hopNoBtn.TextSize = 15
+hopNoBtn.TextColor3 = Color3.fromRGB(235, 235, 235)
+hopNoBtn.Text = "NO - STAY HERE"
+hopNoBtn.Parent = hopCard
+
+local hopNoCorner = Instance.new("UICorner")
+hopNoCorner.CornerRadius = UDim.new(0, 8)
+hopNoCorner.Parent = hopNoBtn
+
 local function playMaxVolumeDing()
 	if Config.Unloaded then
 		return
@@ -251,7 +350,12 @@ local function startGalaxyDingLoop()
 	task.spawn(function()
 		while not Config.Unloaded and Config.DingSpamActive and Config.GalaxyDetected do
 			playMaxVolumeDing()
-			task.wait(0.14)
+			local elapsed = 0
+			while elapsed < 10 and not Config.Unloaded and Config.DingSpamActive and Config.GalaxyDetected do
+				local step = math.min(0.25, 10 - elapsed)
+				task.wait(step)
+				elapsed += step
+			end
 		end
 		Config.DingSpamActive = false
 	end)
@@ -266,6 +370,11 @@ local function setGalaxyAlertState(detected, detailText)
 	elseif not Config.GalaxyDetected then
 		Config.DingSpamActive = false
 	end
+end
+
+local function setHopPromptVisible(visible)
+	Config.HopPromptVisible = visible == true
+	hopBackdrop.Visible = Config.HopPromptVisible
 end
 
 local function getOrderedKeywords()
@@ -463,6 +572,7 @@ local function saveConfig(silent)
 		LoopTpKey = Config.LoopTpKey.Name,
 		LoopTpTargetsKey = Config.LoopTpTargetsKey.Name,
 		AutoFarmKey = Config.AutoFarmKey.Name,
+		CheckerKey = Config.CheckerKey.Name,
 		HopKey = Config.HopKey.Name,
 		HomeKey = Config.HomeKey.Name,
 		CosmosKey = Config.CosmosKey.Name,
@@ -548,6 +658,7 @@ local function loadConfig()
 	if data.LoopTpKey ~= nil then Config.LoopTpKey = keyCodeFromName(data.LoopTpKey) end
 	if data.LoopTpTargetsKey ~= nil then Config.LoopTpTargetsKey = keyCodeFromName(data.LoopTpTargetsKey) end
 	if data.AutoFarmKey ~= nil then Config.AutoFarmKey = keyCodeFromName(data.AutoFarmKey) end
+	if data.CheckerKey ~= nil then Config.CheckerKey = keyCodeFromName(data.CheckerKey) end
 	if data.HopKey ~= nil then Config.HopKey = keyCodeFromName(data.HopKey) end
 	if data.HomeKey ~= nil then Config.HomeKey = keyCodeFromName(data.HomeKey) end
 	if data.CosmosKey ~= nil then Config.CosmosKey = keyCodeFromName(data.CosmosKey) end
@@ -970,7 +1081,7 @@ local function waitForReadyRoot(char)
 end
 
 local function isAutomationActive()
-	return Config.AutoFarmGood or Config.LoopTpSelectedMatch or Config.LoopTpActiveTargets or Config.LoopTpNearest
+	return Config.AutoFarmGood or Config.LoopTpSelectedMatch or Config.LoopTpActiveTargets or Config.LoopTpNearest or Config.ServerCheckerActive
 end
 
 local function spawnAtCosmosIsland(reasonLabel)
@@ -1314,10 +1425,11 @@ local function scanTargetsAndAlert()
 		if meetsMinValue(numericVal) then
 			table.insert(alertMatches, entryData)
 
-			if kw == "galaxy" or string.find(string.lower(tostring(rawName)), "galaxy", 1, true) then
+			local lowerName = string.lower(tostring(rawName))
+			if kw == "galaxy" or kw == "dragon" or string.find(lowerName, "galaxy", 1, true) or string.find(lowerName, "dragon", 1, true) then
 				galaxyFound = true
 				if not galaxyDetail then
-					galaxyDetail = "GALAXY FOUND: " .. string.upper(displayText)
+					galaxyDetail = "ALERT FOUND: " .. string.upper(displayText)
 				end
 			end
 
@@ -1403,6 +1515,96 @@ local function scanTargetsAndAlert()
 	return bestCf, bestKw, bestLabel, bestDist, activeMatches
 end
 
+local function setFlying(enabled)
+	if Config.Unloaded then
+		return
+	end
+	Config.Flying = enabled == true
+	local hum = getHumanoid()
+	local root = getRootPart()
+
+	if Config.Flying then
+		local startPos = Config.HoverPos or (root and root.Position) or CHECKER_CENTER
+		Config.HoverPos = startPos
+		Config.RootAnchorPos = startPos
+		suppressNormalMovement(hum, root, true)
+		syncCameraMode(hum, startPos)
+	else
+		Config.HoverPos = nil
+		Config.RootAnchorPos = nil
+		suppressNormalMovement(hum, root, false)
+	end
+	refreshUi()
+end
+
+local function setServerCheckerActive(enabled)
+	Config.ServerCheckerActive = enabled == true
+	if Config.ServerCheckerActive then
+		setHopPromptVisible(false)
+		Config.AutoFarmGood = false
+		Config.LoopTpSelectedMatch = false
+		Config.SelectedLoopMatchKey = nil
+		Config.LoopTpActiveTargets = false
+		Config.LoopTpNearest = false
+		Config.CheckerAngle = 0
+		Config.CheckerTotalAngle = 0
+		Config.CheckerFoundMatch = false
+		if not Config.Flying then
+			setFlying(true)
+		end
+		tpToSpot(CHECKER_CENTER, "CHECKER START", true)
+		Config.LastStatus = "SERVER CHECKER: SPINNING..."
+	else
+		Config.LastStatus = "SERVER CHECKER: OFF"
+	end
+	refreshUi()
+end
+
+local function stepServerChecker(dt)
+	if Config.Unloaded or not Config.ServerCheckerActive then
+		return
+	end
+
+	local bestCf, _, label = scanTargetsAndAlert()
+	if bestCf or (#Config.LatestActiveMatches > 0) then
+		Config.CheckerFoundMatch = true
+		Config.ServerCheckerActive = false
+		setHopPromptVisible(false)
+		Config.LastStatus = "CHECKER FOUND: " .. tostring(label or "MATCH")
+		refreshUi()
+		return
+	end
+
+	local clampedDt = math.clamp(dt, 0, 0.05)
+	local sweepSpeed = math.max(Config.Speed, 140)
+	local maxSweepAngle = math.pi * 2 * CHECKER_TURNS
+	local avgRadius = math.max(12, CHECKER_MAX_RADIUS * 0.55)
+	local angularRate = math.clamp(sweepSpeed / avgRadius, 1.2, 6.5)
+
+	local deltaAngle = angularRate * clampedDt
+	Config.CheckerAngle += deltaAngle
+	Config.CheckerTotalAngle += deltaAngle
+
+	local progress = math.clamp(Config.CheckerTotalAngle / maxSweepAngle, 0, 1)
+	local radius = progress * CHECKER_MAX_RADIUS
+	local x = CHECKER_CENTER.X + (math.cos(Config.CheckerAngle) * radius)
+	local z = CHECKER_CENTER.Z + (math.sin(Config.CheckerAngle) * radius)
+	local y = CHECKER_CENTER.Y + (math.sin(Config.CheckerAngle * 2) * 3.5)
+
+	tpToSpot(Vector3.new(x, y, z), "SERVER CHECKER", true)
+	Config.LastStatus = string.format("CHECKING SERVER... %d%%", math.floor(progress * 100))
+
+	if Config.CheckerTotalAngle >= maxSweepAngle then
+		Config.ServerCheckerActive = false
+		tpToSpot(CHECKER_CENTER, "CHECKER END", true)
+		if not Config.CheckerFoundMatch then
+			setHopPromptVisible(true)
+			Config.LastStatus = "NOTHING FOUND - HOP?"
+		end
+		refreshUi()
+	end
+end
+
 local function stepAutoFarmGood()
 	if Config.Unloaded or not Config.AutoFarmGood then
 		return
@@ -1420,6 +1622,8 @@ end
 local function setAutoFarmGood(enabled)
 	Config.AutoFarmGood = enabled == true
 	if Config.AutoFarmGood then
+		setHopPromptVisible(false)
+		Config.ServerCheckerActive = false
 		if not Config.Flying then
 			setFlying(true)
 		end
@@ -1472,6 +1676,8 @@ local function toggleLoopTpToMatch(matchEntry)
 		return
 	end
 
+	setHopPromptVisible(false)
+	Config.ServerCheckerActive = false
 	Config.LoopTpSelectedMatch = true
 	Config.SelectedLoopMatchKey = matchEntry.key
 	Config.LoopTpActiveTargets = false
@@ -1514,6 +1720,8 @@ end
 local function setLoopTpActiveTargets(enabled)
 	Config.LoopTpActiveTargets = enabled == true
 	if Config.LoopTpActiveTargets then
+		setHopPromptVisible(false)
+		Config.ServerCheckerActive = false
 		Config.LoopTpSelectedMatch = false
 		Config.SelectedLoopMatchKey = nil
 		if not Config.Flying then
@@ -1608,26 +1816,49 @@ local function fetchServersJson(placeId, cursor)
 	return nil
 end
 
+local function resetHopState(statusMsg)
+	Config.Hopping = false
+	if statusMsg then
+		Config.LastStatus = statusMsg
+	end
+	refreshUi()
+end
+
+track(TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, message)
+	if player and player ~= LocalPlayer then
+		return
+	end
+	Config.LastTeleportFailReason = tostring(teleportResult and teleportResult.Name or message or "TELEPORT FAILED")
+end))
+
 local function serverHopRandom()
 	if Config.Unloaded or Config.Hopping then
 		return
 	end
+	setHopPromptVisible(false)
 	Config.Hopping = true
+	Config.HopAttemptToken += 1
+	local myToken = Config.HopAttemptToken
+	Config.LastTeleportFailReason = nil
+
 	local currentJobId = tostring(game.JobId or "")
 	if currentJobId ~= "" then
 		banServerId(currentJobId, true)
 	end
-	Config.LastStatus = "HOPPING (BANNING JOB ID)..."
+	Config.LastStatus = "HOPPING (SKIPPING FULL)..."
 	saveConfig(true)
 	refreshUi()
 
 	task.spawn(function()
 		local placeId = game.PlaceId
-		local unbannedCandidates = {}
+		local candidates = {}
 		local fallbackCandidates = {}
 		local cursor = ""
 
-		for _ = 1, 12 do
+		for _ = 1, 15 do
+			if Config.Unloaded or Config.HopAttemptToken ~= myToken then
+				return
+			end
 			local page = fetchServersJson(placeId, cursor)
 			if type(page) ~= "table" or type(page.data) ~= "table" then
 				break
@@ -1636,16 +1867,17 @@ local function serverHopRandom()
 				if type(srv) == "table" and type(srv.id) == "string" and srv.id ~= "" then
 					local playing = tonumber(srv.playing) or 0
 					local maxPlayers = tonumber(srv.maxPlayers) or 0
-					if maxPlayers <= 0 or playing < maxPlayers then
+					local hasOpenSlot = (maxPlayers <= 0) or (playing < maxPlayers)
+					if hasOpenSlot then
 						if not isServerBanned(srv.id) then
-							table.insert(unbannedCandidates, srv.id)
+							table.insert(candidates, srv.id)
 						elseif srv.id ~= currentJobId then
 							table.insert(fallbackCandidates, srv.id)
 						end
 					end
 				end
 			end
-			if #unbannedCandidates > 0 and math.random() < 0.5 then
+			if #candidates >= 15 and math.random() < 0.5 then
 				break
 			end
 			if type(page.nextPageCursor) == "string" and page.nextPageCursor ~= "" then
@@ -1655,40 +1887,89 @@ local function serverHopRandom()
 			end
 		end
 
-		local chosenId = nil
-		if #unbannedCandidates > 0 then
-			chosenId = unbannedCandidates[math.random(1, #unbannedCandidates)]
-			banServerId(chosenId, true)
-			Config.LastStatus = "JOINING NEW JOB ID..."
-		elseif #fallbackCandidates > 0 then
-			chosenId = fallbackCandidates[math.random(1, #fallbackCandidates)]
-			Config.LastStatus = "ALL BANNED: PICKING SERVER..."
-		end
+		local pool = (#candidates > 0) and candidates or fallbackCandidates
+		local tried = {}
+		local maxTries = math.min(#pool, 8)
 
-		if chosenId then
+		for attempt = 1, maxTries do
+			if Config.Unloaded or Config.HopAttemptToken ~= myToken then
+				return
+			end
+
+			local pickIdx = nil
+			for _ = 1, 20 do
+				local idx = math.random(1, #pool)
+				if not tried[idx] then
+					pickIdx = idx
+					break
+				end
+			end
+			if not pickIdx then
+				break
+			end
+			tried[pickIdx] = true
+
+			local chosenId = pool[pickIdx]
+			banServerId(chosenId, true)
+			Config.LastTeleportFailReason = nil
+			Config.LastStatus = string.format("HOP TRY %d/%d...", attempt, maxTries)
 			refreshUi()
+
 			local okTp = pcall(function()
 				TeleportService:TeleportToPlaceInstance(placeId, chosenId, LocalPlayer)
 			end)
+
 			if okTp then
-				return
+				local waitStart = os.clock()
+				local failedThisTry = false
+				while (os.clock() - waitStart) < 3.0 do
+					if Config.Unloaded or Config.HopAttemptToken ~= myToken then
+						return
+					end
+					if Config.LastTeleportFailReason ~= nil then
+						failedThisTry = true
+						break
+					end
+					task.wait(0.15)
+				end
+				if not failedThisTry then
+					task.delay(6, function()
+						if not Config.Unloaded and Config.Hopping and Config.HopAttemptToken == myToken then
+							resetHopState("HOP TIMED OUT - RETRY")
+						end
+					end)
+					return
+				end
 			end
 		end
 
-		Config.LastStatus = "FALLBACK TELEPORT..."
+		if Config.Unloaded or Config.HopAttemptToken ~= myToken then
+			return
+		end
+
+		Config.LastStatus = "FALLBACK SERVER HOP..."
 		refreshUi()
 		pcall(function()
 			TeleportService:Teleport(placeId, LocalPlayer)
 		end)
-		task.delay(4, function()
-			if not Config.Unloaded then
-				Config.Hopping = false
-				Config.LastStatus = "HOP FAILED / TRY AGAIN"
-				refreshUi()
+
+		task.delay(5, function()
+			if not Config.Unloaded and Config.Hopping and Config.HopAttemptToken == myToken then
+				resetHopState("HOP FAILED (SERVERS FULL)")
 			end
 		end)
 	end)
 end
+
+track(hopYesBtn.MouseButton1Click:Connect(function()
+	serverHopRandom()
+end))
+
+track(hopNoBtn.MouseButton1Click:Connect(function()
+	setHopPromptVisible(false)
+	Config.LastStatus = "STAYED IN SERVER"
+	refreshUi()
+end))
 
 local function getNearestPlayerTarget()
 	local origin = getCurrentCoords()
@@ -1715,7 +1996,7 @@ local function getNearestPlayerTarget()
 end
 
 local function stepLoopTpNearest()
-	if Config.Unloaded or not Config.LoopTpNearest or Config.AutoFarmGood or Config.LoopTpActiveTargets or Config.LoopTpSelectedMatch then
+	if Config.Unloaded or not Config.LoopTpNearest or Config.AutoFarmGood or Config.LoopTpActiveTargets or Config.LoopTpSelectedMatch or Config.ServerCheckerActive then
 		return
 	end
 	local targetPlr, targetRoot, dist = getNearestPlayerTarget()
@@ -1732,6 +2013,8 @@ end
 local function setLoopTpNearest(enabled)
 	Config.LoopTpNearest = enabled == true
 	if Config.LoopTpNearest then
+		setHopPromptVisible(false)
+		Config.ServerCheckerActive = false
 		Config.LoopTpSelectedMatch = false
 		Config.SelectedLoopMatchKey = nil
 		stepLoopTpNearest()
@@ -1752,28 +2035,6 @@ local function copyCoordsToClipboard()
 		copied = pcall(toclipboard, text)
 	end
 	Config.LastStatus = copied and ("COPIED: " .. text) or ("XYZ: " .. text)
-	refreshUi()
-end
-
-local function setFlying(enabled)
-	if Config.Unloaded then
-		return
-	end
-	Config.Flying = enabled == true
-	local hum = getHumanoid()
-	local root = getRootPart()
-
-	if Config.Flying then
-		local startPos = Config.HoverPos or (root and root.Position) or Vector3.zero
-		Config.HoverPos = startPos
-		Config.RootAnchorPos = startPos
-		suppressNormalMovement(hum, root, true)
-		syncCameraMode(hum, startPos)
-	else
-		Config.HoverPos = nil
-		Config.RootAnchorPos = nil
-		suppressNormalMovement(hum, root, false)
-	end
 	refreshUi()
 end
 
@@ -1841,7 +2102,7 @@ local function getMoveVector()
 end
 
 local function stepTpFly(dt)
-	if Config.Unloaded or not Config.Flying then
+	if Config.Unloaded or not Config.Flying or Config.ServerCheckerActive then
 		return
 	end
 	Camera = workspace.CurrentCamera or Camera
@@ -1941,57 +2202,6 @@ ScreenGui.ResetOnSpawn = false
 ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 ScreenGui.Parent = guiParent()
 
-local AlertGui = Instance.new("ScreenGui")
-AlertGui.Name = ALERT_GUI_NAME
-AlertGui.ResetOnSpawn = false
-AlertGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-AlertGui.Parent = guiParent()
-
-local alertFrame = Instance.new("Frame")
-alertFrame.Size = UDim2.fromOffset(360, 64)
-alertFrame.Position = UDim2.new(1, -374, 1, -78)
-alertFrame.BackgroundColor3 = Color3.fromRGB(16, 16, 16)
-alertFrame.BorderSizePixel = 2
-alertFrame.BorderColor3 = Color3.fromRGB(235, 40, 40)
-alertFrame.Visible = false
-alertFrame.Parent = AlertGui
-
-local alertCorner = Instance.new("UICorner")
-alertCorner.CornerRadius = UDim.new(0, 12)
-alertCorner.Parent = alertFrame
-
-local alertTitle = Instance.new("TextLabel")
-alertTitle.Size = UDim2.new(1, -20, 0, 18)
-alertTitle.Position = UDim2.fromOffset(10, 6)
-alertTitle.BackgroundTransparency = 1
-alertTitle.Font = Enum.Font.GothamBlack
-alertTitle.TextSize = 11
-alertTitle.TextXAlignment = Enum.TextXAlignment.Left
-alertTitle.TextColor3 = Color3.fromRGB(255, 75, 75)
-alertTitle.Text = "SERVER ALERT"
-alertTitle.Parent = alertFrame
-
-local alertTimerLbl = Instance.new("TextLabel")
-alertTimerLbl.Size = UDim2.fromOffset(60, 18)
-alertTimerLbl.Position = UDim2.new(1, -70, 0, 6)
-alertTimerLbl.BackgroundTransparency = 1
-alertTimerLbl.Font = Enum.Font.RobotoMono
-alertTimerLbl.TextSize = 10
-alertTimerLbl.TextXAlignment = Enum.TextXAlignment.Right
-alertTimerLbl.TextColor3 = Color3.fromRGB(220, 140, 140)
-alertTimerLbl.Parent = alertFrame
-
-local alertLabel = Instance.new("TextLabel")
-alertLabel.Size = UDim2.new(1, -20, 0, 30)
-alertLabel.Position = UDim2.fromOffset(10, 26)
-alertLabel.BackgroundTransparency = 1
-alertLabel.Font = Enum.Font.GothamBold
-alertLabel.TextSize = 13
-alertLabel.TextXAlignment = Enum.TextXAlignment.Left
-alertLabel.TextTruncate = Enum.TextTruncate.AtEnd
-alertLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
-alertLabel.Parent = alertFrame
-
 local function cleanupAll()
 	if Config.Unloaded then
 		return
@@ -2001,6 +2211,9 @@ local function cleanupAll()
 	Config.Unloaded = true
 	Config.GalaxyDetected = false
 	Config.DingSpamActive = false
+	Config.ServerCheckerActive = false
+	Config.HopPromptVisible = false
+	Config.Hopping = false
 	Config.Flying = false
 	Config.LoopTpNearest = false
 	Config.LoopTpActiveTargets = false
@@ -2021,7 +2234,7 @@ local function cleanupAll()
 	if _G.QuickTpFlyCleanup == cleanupAll then
 		_G.QuickTpFlyCleanup = nil
 	end
-	for _, g in ipairs({ ScreenGui, AlertGui, GalaxyAlertGui }) do
+	for _, g in ipairs({ ScreenGui, GalaxyAlertGui, HopPromptGui }) do
 		if g then
 			pcall(function()
 				g:Destroy()
@@ -2034,7 +2247,7 @@ _G.QuickTpFlyCleanup = cleanupAll
 
 do
 	local frame = Instance.new("Frame")
-	frame.Size = UDim2.fromOffset(272, 866)
+	frame.Size = UDim2.fromOffset(272, 890)
 	frame.Position = UDim2.fromOffset(40, 70)
 	frame.BackgroundColor3 = Color3.fromRGB(14, 14, 14)
 	frame.BorderSizePixel = 1
@@ -2079,9 +2292,21 @@ do
 		setFlying(not Config.Flying)
 	end))
 
+	local checkerBtn = Instance.new("TextButton")
+	checkerBtn.Size = UDim2.new(1, -16, 0, 22)
+	checkerBtn.Position = UDim2.fromOffset(8, 55)
+	checkerBtn.BorderSizePixel = 1
+	checkerBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
+	checkerBtn.Font = Enum.Font.GothamBold
+	checkerBtn.TextSize = 10
+	checkerBtn.Parent = frame
+	track(checkerBtn.MouseButton1Click:Connect(function()
+		setServerCheckerActive(not Config.ServerCheckerActive)
+	end))
+
 	local autoFarmBtn = Instance.new("TextButton")
 	autoFarmBtn.Size = UDim2.new(1, -16, 0, 22)
-	autoFarmBtn.Position = UDim2.fromOffset(8, 56)
+	autoFarmBtn.Position = UDim2.fromOffset(8, 80)
 	autoFarmBtn.BorderSizePixel = 1
 	autoFarmBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
 	autoFarmBtn.Font = Enum.Font.GothamBold
@@ -2093,7 +2318,7 @@ do
 
 	local targetTitleLbl = Instance.new("TextLabel")
 	targetTitleLbl.Size = UDim2.new(1, -16, 0, 14)
-	targetTitleLbl.Position = UDim2.fromOffset(8, 80)
+	targetTitleLbl.Position = UDim2.fromOffset(8, 104)
 	targetTitleLbl.BackgroundTransparency = 1
 	targetTitleLbl.Font = Enum.Font.GothamBold
 	targetTitleLbl.TextSize = 9
@@ -2104,7 +2329,7 @@ do
 
 	local keywordScroll = Instance.new("ScrollingFrame")
 	keywordScroll.Size = UDim2.new(1, -16, 0, 56)
-	keywordScroll.Position = UDim2.fromOffset(8, 95)
+	keywordScroll.Position = UDim2.fromOffset(8, 119)
 	keywordScroll.BackgroundColor3 = Color3.fromRGB(18, 18, 18)
 	keywordScroll.BorderSizePixel = 1
 	keywordScroll.BorderColor3 = Color3.fromRGB(80, 80, 80)
@@ -2153,7 +2378,7 @@ do
 
 	local activeListTitleLbl = Instance.new("TextLabel")
 	activeListTitleLbl.Size = UDim2.new(1, -16, 0, 14)
-	activeListTitleLbl.Position = UDim2.fromOffset(8, 153)
+	activeListTitleLbl.Position = UDim2.fromOffset(8, 177)
 	activeListTitleLbl.BackgroundTransparency = 1
 	activeListTitleLbl.Font = Enum.Font.GothamBold
 	activeListTitleLbl.TextSize = 9
@@ -2164,7 +2389,7 @@ do
 
 	local activeMatchScroll = Instance.new("ScrollingFrame")
 	activeMatchScroll.Size = UDim2.new(1, -16, 0, 74)
-	activeMatchScroll.Position = UDim2.fromOffset(8, 168)
+	activeMatchScroll.Position = UDim2.fromOffset(8, 192)
 	activeMatchScroll.BackgroundColor3 = Color3.fromRGB(18, 18, 18)
 	activeMatchScroll.BorderSizePixel = 1
 	activeMatchScroll.BorderColor3 = Color3.fromRGB(90, 90, 90)
@@ -2260,7 +2485,7 @@ do
 
 	local kwInput = Instance.new("TextBox")
 	kwInput.Size = UDim2.new(1, -66, 0, 20)
-	kwInput.Position = UDim2.fromOffset(8, 246)
+	kwInput.Position = UDim2.fromOffset(8, 270)
 	kwInput.BackgroundColor3 = Color3.fromRGB(22, 22, 22)
 	kwInput.BorderSizePixel = 1
 	kwInput.BorderColor3 = Color3.fromRGB(110, 110, 110)
@@ -2275,7 +2500,7 @@ do
 
 	local addKwBtn = Instance.new("TextButton")
 	addKwBtn.Size = UDim2.fromOffset(52, 20)
-	addKwBtn.Position = UDim2.new(1, -56, 0, 246)
+	addKwBtn.Position = UDim2.new(1, -56, 0, 270)
 	addKwBtn.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
 	addKwBtn.BorderSizePixel = 1
 	addKwBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
@@ -2303,7 +2528,7 @@ do
 		end
 	end))
 
-	local baseY = 272
+	local baseY = 296
 
 	local hopBtn = Instance.new("TextButton")
 	hopBtn.Size = UDim2.new(1, -16, 0, 22)
@@ -2657,19 +2882,20 @@ do
 
 	local bindStartY = baseY + 294
 	local _, updFlyBind = makeBindRow(bindStartY, "FLY BIND", "Fly", function() return Config.FlyKey end)
-	local _, updAutoFarmBind = makeBindRow(bindStartY + 22, "AUTO FARM BIND", "AutoFarm", function() return Config.AutoFarmKey end)
-	local _, updHopBind = makeBindRow(bindStartY + 44, "SERVER HOP BIND", "Hop", function() return Config.HopKey end)
-	local _, updLoopTargetsBind = makeBindRow(bindStartY + 66, "LOOP TP TO BIND", "LoopTpTargets", function() return Config.LoopTpTargetsKey end)
-	local _, updLoopTpBind = makeBindRow(bindStartY + 88, "LOOP NEAREST BIND", "LoopTp", function() return Config.LoopTpKey end)
-	local _, updStealthBind = makeBindRow(bindStartY + 110, "ROOT ANCHOR BIND", "Stealth", function() return Config.StealthKey end)
-	local _, updHomeBind = makeBindRow(bindStartY + 132, "HOME BIND", "Home", function() return Config.HomeKey end)
-	local _, updCosmosBind = makeBindRow(bindStartY + 154, "COSMOS ISAND BIND", "Cosmos", function() return Config.CosmosKey end)
-	local _, updUpBind = makeBindRow(bindStartY + 176, "SPEED + BIND", "Up", function() return Config.SpeedUpKey end)
-	local _, updDownBind = makeBindRow(bindStartY + 198, "SPEED - BIND", "Down", function() return Config.SpeedDownKey end)
+	local _, updCheckerBind = makeBindRow(bindStartY + 22, "CHECKER BIND", "Checker", function() return Config.CheckerKey end)
+	local _, updAutoFarmBind = makeBindRow(bindStartY + 44, "AUTO FARM BIND", "AutoFarm", function() return Config.AutoFarmKey end)
+	local _, updHopBind = makeBindRow(bindStartY + 66, "SERVER HOP BIND", "Hop", function() return Config.HopKey end)
+	local _, updLoopTargetsBind = makeBindRow(bindStartY + 88, "LOOP TP TO BIND", "LoopTpTargets", function() return Config.LoopTpTargetsKey end)
+	local _, updLoopTpBind = makeBindRow(bindStartY + 110, "LOOP NEAREST BIND", "LoopTp", function() return Config.LoopTpKey end)
+	local _, updStealthBind = makeBindRow(bindStartY + 132, "ROOT ANCHOR BIND", "Stealth", function() return Config.StealthKey end)
+	local _, updHomeBind = makeBindRow(bindStartY + 154, "HOME BIND", "Home", function() return Config.HomeKey end)
+	local _, updCosmosBind = makeBindRow(bindStartY + 176, "COSMOS ISAND BIND", "Cosmos", function() return Config.CosmosKey end)
+	local _, updUpBind = makeBindRow(bindStartY + 198, "SPEED + BIND", "Up", function() return Config.SpeedUpKey end)
+	local _, updDownBind = makeBindRow(bindStartY + 220, "SPEED - BIND", "Down", function() return Config.SpeedDownKey end)
 
 	local saveCfgBtn = Instance.new("TextButton")
 	saveCfgBtn.Size = UDim2.new(1, -16, 0, 20)
-	saveCfgBtn.Position = UDim2.fromOffset(8, bindStartY + 222)
+	saveCfgBtn.Position = UDim2.fromOffset(8, bindStartY + 244)
 	saveCfgBtn.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
 	saveCfgBtn.BorderSizePixel = 1
 	saveCfgBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
@@ -2684,7 +2910,7 @@ do
 
 	local coordsLbl = Instance.new("TextLabel")
 	coordsLbl.Size = UDim2.new(1, -76, 0, 18)
-	coordsLbl.Position = UDim2.fromOffset(8, bindStartY + 246)
+	coordsLbl.Position = UDim2.fromOffset(8, bindStartY + 268)
 	coordsLbl.BackgroundTransparency = 1
 	coordsLbl.Font = Enum.Font.RobotoMono
 	coordsLbl.TextSize = 9
@@ -2694,7 +2920,7 @@ do
 
 	local copyCoordsBtn = Instance.new("TextButton")
 	copyCoordsBtn.Size = UDim2.fromOffset(62, 18)
-	copyCoordsBtn.Position = UDim2.new(1, -70, 0, bindStartY + 246)
+	copyCoordsBtn.Position = UDim2.new(1, -70, 0, bindStartY + 268)
 	copyCoordsBtn.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
 	copyCoordsBtn.BorderSizePixel = 1
 	copyCoordsBtn.BorderColor3 = Color3.fromRGB(120, 120, 120)
@@ -2707,7 +2933,7 @@ do
 
 	local statusLbl = Instance.new("TextLabel")
 	statusLbl.Size = UDim2.new(1, -16, 0, 16)
-	statusLbl.Position = UDim2.fromOffset(8, bindStartY + 268)
+	statusLbl.Position = UDim2.fromOffset(8, bindStartY + 290)
 	statusLbl.BackgroundTransparency = 1
 	statusLbl.Font = Enum.Font.GothamBold
 	statusLbl.TextSize = 9
@@ -2722,6 +2948,10 @@ do
 		toggleBtn.Text = Config.Flying and "TP FLY: ON" or "TP FLY: OFF"
 		toggleBtn.BackgroundColor3 = Config.Flying and Color3.fromRGB(240, 240, 240) or Color3.fromRGB(28, 28, 28)
 		toggleBtn.TextColor3 = Config.Flying and Color3.fromRGB(12, 12, 12) or Color3.fromRGB(220, 220, 220)
+
+		checkerBtn.Text = Config.ServerCheckerActive and "SERVER CHECKER: SPINNING" or "SERVER CHECKER (9.6, 7705.4, 8.2)"
+		checkerBtn.BackgroundColor3 = Config.ServerCheckerActive and Color3.fromRGB(240, 240, 240) or Color3.fromRGB(28, 28, 28)
+		checkerBtn.TextColor3 = Config.ServerCheckerActive and Color3.fromRGB(12, 12, 12) or Color3.fromRGB(220, 220, 220)
 
 		autoFarmBtn.Text = Config.AutoFarmGood and "AUTO FARM GOOD: ON" or "AUTO FARM GOOD: OFF"
 		autoFarmBtn.BackgroundColor3 = Config.AutoFarmGood and Color3.fromRGB(240, 240, 240) or Color3.fromRGB(28, 28, 28)
@@ -2751,15 +2981,8 @@ do
 			end
 		end
 
-		if AlertGui and AlertGui.Parent then
-			local remaining = Config.AlertExpiresAt - os.clock()
-			if Config.LastAlertText and Config.LastAlertText ~= "" and remaining > 0 then
-				alertLabel.Text = Config.LastAlertText
-				alertTimerLbl.Text = string.format("%.1fs", remaining)
-				alertFrame.Visible = true
-			else
-				alertFrame.Visible = false
-			end
+		if HopPromptGui and HopPromptGui.Parent then
+			hopBackdrop.Visible = Config.HopPromptVisible == true
 		end
 
 		hopBtn.Text = Config.Hopping and "HOPPING..." or "SERVER HOP (RANDOM)"
@@ -2804,6 +3027,7 @@ do
 		coordsLbl.Text = "XYZ: " .. formatCoords(getCurrentCoords())
 		statusLbl.Text = Config.LastStatus or (Config.Flying and "MODE: TP FLY ACTIVE" or "MODE: READY")
 		updFlyBind()
+		updCheckerBind()
 		updAutoFarmBind()
 		updHopBind()
 		updLoopTargetsBind()
@@ -2826,6 +3050,8 @@ track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 		local chosen = (input.KeyCode == Enum.KeyCode.Escape) and Enum.KeyCode.Unknown or input.KeyCode
 		if Config.ListeningFor == "Fly" then
 			Config.FlyKey = chosen
+		elseif Config.ListeningFor == "Checker" then
+			Config.CheckerKey = chosen
 		elseif Config.ListeningFor == "AutoFarm" then
 			Config.AutoFarmKey = chosen
 		elseif Config.ListeningFor == "Hop" then
@@ -2857,6 +3083,8 @@ track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 
 	if Config.FlyKey ~= Enum.KeyCode.Unknown and input.KeyCode == Config.FlyKey then
 		setFlying(not Config.Flying)
+	elseif Config.CheckerKey ~= Enum.KeyCode.Unknown and input.KeyCode == Config.CheckerKey then
+		setServerCheckerActive(not Config.ServerCheckerActive)
 	elseif Config.AutoFarmKey ~= Enum.KeyCode.Unknown and input.KeyCode == Config.AutoFarmKey then
 		setAutoFarmGood(not Config.AutoFarmGood)
 	elseif Config.HopKey ~= Enum.KeyCode.Unknown and input.KeyCode == Config.HopKey then
@@ -2908,7 +3136,11 @@ end)
 
 track(RunService.Stepped:Connect(function(_, dt)
 	if not Config.Unloaded then
-		pcall(stepTpFly, dt)
+		if Config.ServerCheckerActive then
+			pcall(stepServerChecker, dt)
+		else
+			pcall(stepTpFly, dt)
+		end
 	end
 end))
 
@@ -2917,13 +3149,19 @@ track(RunService.Heartbeat:Connect(function(dt)
 	if Config.Unloaded then
 		return
 	end
-	pcall(stepTpFly, dt)
+	if Config.ServerCheckerActive then
+		pcall(stepServerChecker, dt)
+	else
+		pcall(stepTpFly, dt)
+	end
 	pcall(stepLoopTpNearest)
 
 	local now = os.clock()
-	if Config.AutoFarmGood or Config.LoopTpSelectedMatch or Config.LoopTpActiveTargets or (now - lastScanTick) >= 0.5 then
+	if Config.ServerCheckerActive or Config.AutoFarmGood or Config.LoopTpSelectedMatch or Config.LoopTpActiveTargets or (now - lastScanTick) >= 0.5 then
 		lastScanTick = now
-		if Config.AutoFarmGood then
+		if Config.ServerCheckerActive then
+			pcall(scanTargetsAndAlert)
+		elseif Config.AutoFarmGood then
 			pcall(stepAutoFarmGood)
 		elseif Config.LoopTpSelectedMatch then
 			pcall(stepLoopTpSelectedMatch, false)
