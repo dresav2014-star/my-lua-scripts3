@@ -1,1 +1,2 @@
-ONLY USE IF U WANT THE SCRIPT IF NOT DO NOT EXECUTE
+execute this
+print("ima gay boi")
